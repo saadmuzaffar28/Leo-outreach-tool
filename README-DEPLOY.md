@@ -31,6 +31,19 @@ changes, from a `while` loop to an HTTP request.
 Every tick is safe to run concurrently or twice: sends are claimed atomically
 (`pending` → `sending` with a lease) before anything goes out.
 
+### Timezone: the warm-up window is *server*-local
+
+`WarmupMailboxSettings.warmupWindowStart/End` (documented as a "local-time HH:mm
+window") is evaluated against the server clock. On this PC that meant Pakistan
+time (UTC+5); Vercel's Node runtime is UTC and **Vercel reserves the `TZ`
+environment variable**, so it cannot be overridden there. A window left as
+`09:00–23:00` would therefore send from 14:00 to 04:00 Pakistan time. This
+deployment stores `04:00–18:00`, the exact UTC equivalent of 09:00–23:00 in
+Pakistan.
+
+Anything else keyed to local hours follows the same rule — for example the SMS
+analytics "by hour" chart now buckets in UTC.
+
 ---
 
 ## Read this before you enable the schedule: never run both schedulers
@@ -65,6 +78,15 @@ pm2 stop leo-outreach-worker leo-outreach-warmup leo-outreach-reply leo-outreach
 `leo-outreach` (the web server on :3010) can keep running if you still want the
 LAN UI; it does not send mail on its own. To go back the other way, disable the
 workflow first, then `pm2 start ecosystem.config.cjs`.
+
+> **The LAN UI is now a detached copy.** After cutover it is still wired to the
+> **local** Postgres (`:5438`), while the cloud senders read **Neon**. Editing
+> settings, campaigns or mailboxes in the `:3010` UI *will not* change what the
+> cloud sends, and vice versa — the two databases no longer see each other.
+> Treat **the Vercel URL as the app** for anything that affects sending. To make
+> the LAN UI share one source of truth, point `.env` `DATABASE_URL` (and
+> `DATABASE_URL_UNPOOLED`) at Neon and restart `leo-outreach`; to remove the
+> ambiguity entirely, `pm2 stop leo-outreach` and use Vercel only.
 
 ---
 
@@ -257,8 +279,16 @@ Note the production URL it prints, and make sure `APP_URL` matches it exactly.
 
 ## Step 6 — Schedule the workers
 
-The repository contains `.github/workflows/outreach-cron.yml`. It fires the four
-tick endpoints every 5 minutes.
+The repository contains `.github/workflows/outreach-cron.yml`. It fires the
+campaign, reply and warm-up tick endpoints every 5 minutes.
+
+Two repository properties decide whether the schedule runs at all:
+
+- **GitHub only runs `schedule` triggers from the DEFAULT branch.** If your work
+  lives on another branch, the cron silently never fires. Check **Settings →
+  General → Default branch** (this deployment uses `master`).
+- **Actions minutes are free only on a public repository** — see the cost note
+  below.
 
 Add these in **GitHub → Settings → Secrets and variables → Actions**:
 
@@ -266,6 +296,20 @@ Add these in **GitHub → Settings → Secrets and variables → Actions**:
 | --- | --- | --- |
 | Secret | `CRON_SECRET` | the value from Step 4 |
 | Variable | `APP_URL` | `https://<your-domain>` (no trailing slash) |
+
+Then make Vercel deploy from the branch you actually push to. **Vercel →
+Project → Settings → Git → Production Branch** must name that branch (here:
+`master`). It is fixed when the project is linked — to whatever the repository's
+default branch was *at that moment* — and it does **not** follow later default
+branch changes. If it names a stale branch such as `main`, pushes to `master`
+only produce (protected) preview deployments and **production never updates**.
+There is no REST API for this setting; it is dashboard-only.
+
+Trigger the workflow once to confirm it works (**Actions → outreach-cron → Run
+workflow**). Thereafter it runs on its own. The first *scheduled* run can lag
+GitHub's scheduler; a green manual `workflow_dispatch` run proves the endpoints,
+the secret and `APP_URL` are all correct, which is everything the schedule
+itself depends on.
 
 Then trigger it once by hand to confirm: **Actions → outreach-cron → Run
 workflow**. All three steps must print `HTTP 200` and a JSON body.
@@ -313,6 +357,13 @@ send pipeline is not open to the public internet.
 
 Then open the app, log in, and check **Warm-up** and **Campaigns** render real
 data from Neon (not empty), which confirms the migration and `DATABASE_URL`.
+
+Finally, confirm the *schedule* itself is alive — a workflow that has only ever
+run via `workflow_dispatch` means the cron never registered. In **Actions →
+outreach-cron** the run list shows each run's trigger; you want **`schedule`**
+entries appearing every ~5 minutes. If only `workflow_dispatch` rows appear
+after ~30 minutes, re-check that the workflow file is on the **default** branch,
+then push any commit to it to re-register the schedule.
 
 ## Going back to the local deployment
 
