@@ -34,10 +34,18 @@ name: outreach-cron
 # The tick endpoints are idempotent and lease-protected, so a missed or
 # duplicated run never double-sends.
 
+# IMPORTANT (learned the hard way): GitHub registers the cron from the commit
+# that last CHANGED this `cron:` line, and that commit must be authored by a
+# GitHub account with push access to this repository. A commit authored by an
+# identity with no GitHub account (for example a bot address) can leave
+# `schedule` silently inert while `workflow_dispatch` keeps working perfectly --
+# which looks exactly like "the cron is broken". Commits made from this checkout
+# therefore use the account's GitHub noreply identity.
 on:
   schedule:
-    # UTC. Every 5 minutes.
-    - cron: "*/5 * * * *"
+    # UTC. Every 5 minutes, offset by 2 so we are not competing with the
+    # top-of-hour scheduler rush. GitHub enforces a 5-minute minimum.
+    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
   # Manual trigger from the Actions tab, for testing a deploy.
   workflow_dispatch:
 
