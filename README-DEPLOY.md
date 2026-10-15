@@ -61,23 +61,31 @@ other's work. A prospect would get every warm-up message twice, and campaign
 recipients could be mailed twice. That is a deliverability problem, not a
 cosmetic one.
 
-**Rule: exactly one scheduler may be live at any moment.**
+**Rule: exactly one *sender* may be live at any moment.**
 
-| Phase | Local PM2 workers | GitHub Actions schedule |
-| --- | --- | --- |
-| Before cutover | running | not enabled |
-| Switching | **stop them first** | then enable |
-| Cloud-only | stopped or uninstalled | enabled |
+To be precise about what counts: the danger is any process that **opens a
+database and claims rows to send mail** — that is the local PM2 workers versus
+the cloud ticks. A process that only issues HTTP requests at the cloud endpoints
+does *not* qualify, because it holds no data to duplicate and cannot send
+anything. It can only cause extra *triggering* of one tick, which is exactly what
+the endpoints' atomic lease claim already makes safe. `leo-outreach-ticker` is
+that kind of process (see Step 6).
 
-Stop the local senders before enabling the schedule:
+| Phase | Local PM2 senders | GitHub Actions schedule | `leo-outreach-ticker` |
+| --- | --- | --- | --- |
+| Before cutover | running | not enabled | absent |
+| Switching | **stop them first** | then enable | absent |
+| Cloud-only | stopped or uninstalled | enabled | optional stopgap |
+
+Stop the local senders before enabling any cloud trigger:
 
 ```bash
 pm2 stop leo-outreach-worker leo-outreach-warmup leo-outreach-reply leo-outreach-verify
 ```
 
 `leo-outreach` (the web server on :3010) can keep running if you still want the
-LAN UI; it does not send mail on its own. To go back the other way, disable the
-workflow first, then `pm2 start ecosystem.config.cjs`.
+LAN UI; it does not send mail on its own. To go back the other way, stop the
+ticker and disable the workflow first, then `pm2 start ecosystem.config.cjs`.
 
 > **The LAN UI is now a detached copy.** After cutover it is still wired to the
 > **local** Postgres (`:5438`), while the cloud senders read **Neon**. Editing
@@ -310,6 +318,51 @@ workflow**). Thereafter it runs on its own. The first *scheduled* run can lag
 GitHub's scheduler; a green manual `workflow_dispatch` run proves the endpoints,
 the secret and `APP_URL` are all correct, which is everything the schedule
 itself depends on.
+
+### If `schedule` never fires: `scripts/cloud-ticker.cjs`
+
+**Status at the time of writing:** `workflow_dispatch` works and every tick
+endpoint answers `200`, but GitHub produced **zero** `schedule` runs over two
+hours — checked repeatedly, with the workflow on the default branch, repo public,
+Actions enabled and healthy, and the cron line re-registered from an account-owned
+author identity. This matches recurring 2026 reports of GitHub's cron dispatcher
+stalling on individual repositories.
+
+Left unattended that means **warm-up never resumes**, because the rows for each
+day are only created by the first tick of that day.
+
+So a local stopgap ticker is wired up as PM2 app `leo-outreach-ticker`. It issues
+authenticated `GET`s at `campaigns`, `replies` and `warmup` every 5 minutes.
+
+**Why this does not break the one-scheduler rule:** it never opens a database. It
+cannot claim a job or send mail; it only rings the doorbell of the Vercel app,
+which still reads Neon and still claims rows atomically. One database, one send
+pipeline, duplicated triggers harmless by design. See `scripts/cloud-ticker.cjs`.
+
+```bash
+pm2 status leo-outreach-ticker     # online?
+pm2 logs leo-outreach-ticker       # expect "ok HTTP 200" for each tick
+pm2 stop leo-outreach-ticker       # once GitHub's schedule proves reliable
+pm2 delete leo-outreach-ticker     # remove the stopgap entirely
+```
+
+Config lives in the gitignored `.env`:
+
+| Variable | Meaning |
+| --- | --- |
+| `CRON_SECRET` | must equal the Vercel / GitHub secret (64 chars) |
+| `TICKER_APP_URL` | deployed base URL; defaults to the Vercel app. Not `APP_URL`, whose local value is a dead Cloudflare tunnel URL |
+| `TICKER_INTERVAL_MS` | cadence, default `300000` (5 min) |
+
+`verification` is deliberately not ticked — `EMAIL_VERIFICATION_ENABLED=false`
+on Vercel, and the Go sidecar does not exist there.
+
+**Also important:** GitHub registers the cron from the commit that last changed
+the `cron:` line, and that commit must be authored by a GitHub account with push
+access. Commits from this checkout now use
+`saadmuzaffar28 <320015074+saadmuzaffar28@users.noreply.github.com>`; if you push
+from another machine, check `git config user.email` is a verified address on your
+account first.
 
 Then trigger it once by hand to confirm: **Actions → outreach-cron → Run
 workflow**. All three steps must print `HTTP 200` and a JSON body.
