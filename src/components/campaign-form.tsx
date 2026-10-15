@@ -5,6 +5,10 @@ import { useRouter } from "next/navigation";
 import { Button, Label, TextInput, Select, Alert, Card } from "@/components/ui";
 import Link from "next/link";
 import { SmtpMailboxSelect, type SmtpMailboxOption } from "@/components/smtp-mailbox-select";
+import {
+  FollowUpSequenceEditor,
+  type FollowUpSequenceValue,
+} from "@/components/follow-up-sequence-editor";
 
 export interface SenderOption extends SmtpMailboxOption {
   provider: "google" | "microsoft" | "smtp";
@@ -90,6 +94,15 @@ export function CampaignForm({
   const [verificationPolicy, setVerificationPolicy] = useState<
     "OFF" | "WARN" | "BLOCK_INVALID" | "BLOCK_INVALID_AND_RISKY"
   >("OFF");
+  // Open tracking defaults ON (historical behaviour); link tracking defaults
+  // OFF because rewriting links changes the outbound HTML.
+  const [trackingEnabled, setTrackingEnabled] = useState(true);
+  const [linkTrackingEnabled, setLinkTrackingEnabled] = useState(false);
+  // Automated follow-up sequence (off by default — never forced on).
+  const [followUp, setFollowUp] = useState<FollowUpSequenceValue>({
+    enabled: false,
+    steps: [],
+  });
   const [leadCount, setLeadCount] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,6 +130,11 @@ export function CampaignForm({
         ? Boolean(googleId)
         : Boolean(microsoftId);
 
+  const followUpValid =
+    !followUp.enabled ||
+    (followUp.steps.length >= 1 &&
+      followUp.steps.every((s) => Boolean(s.templateId) && Number(s.delayDays) >= 1));
+
   async function create(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -140,6 +158,13 @@ export function CampaignForm({
           // Explicit even when OFF: existing campaigns stay OFF, but the form
           // always records the operator's choice (create schema defaults OFF).
           verificationPolicy,
+          trackingEnabled,
+          linkTrackingEnabled,
+          followUpEnabled: followUp.enabled,
+          followUps: followUp.steps.map((s) => ({
+            templateId: s.templateId,
+            delayDays: s.delayDays,
+          })),
         }),
       });
       const data = await res.json();
@@ -362,6 +387,45 @@ export function CampaignForm({
                     : "Only addresses with a stored VALID result are sent to; everything else is skipped and logged. Unverified addresses are never blocked implicitly — they count in the preview so you can run a bulk verification first."}
             </p>
           </div>
+
+          <div>
+            <Label>Tracking</Label>
+            <label className="mt-1 flex items-start gap-2 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                checked={trackingEnabled}
+                onChange={(e) => setTrackingEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300"
+              />
+              <span>
+                Open tracking — records opens with a hidden pixel.
+                <span className="block text-xs text-slate-500">
+                  Never claims an email was read; image-blocking clients are never counted.
+                </span>
+              </span>
+            </label>
+            <label className="mt-2 flex items-start gap-2 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                checked={linkTrackingEnabled}
+                onChange={(e) => setLinkTrackingEnabled(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300"
+              />
+              <span>
+                Link tracking — records which links recipients click.
+                <span className="block text-xs text-slate-500">
+                  Rewrites links in the HTML part only; requires the LINK_TRACKING_ENABLED server
+                  switch. Plain-text readers are never tracked.
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <FollowUpSequenceEditor
+            templates={templates}
+            value={followUp}
+            onChange={setFollowUp}
+          />
         </div>
       </Card>
 
@@ -372,7 +436,12 @@ export function CampaignForm({
         <Button
           type="submit"
           disabled={
-            busy || !name || !senderValid || !templateId || (leadCount !== null && leadCount === 0)
+            busy ||
+            !name ||
+            !senderValid ||
+            !templateId ||
+            !followUpValid ||
+            (leadCount !== null && leadCount === 0)
           }
         >
           {busy ? "Creating…" : "Create campaign"}

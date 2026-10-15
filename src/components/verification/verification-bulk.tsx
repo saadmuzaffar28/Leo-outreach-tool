@@ -4,6 +4,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { verificationStatusStyle, confidenceLabel } from "@/lib/verification/ui";
 import { verificationBulkSchema } from "@/lib/validation";
 import { normalizeOrNull, parseEmailList } from "@/lib/verification/normalize";
+import { parseCsv } from "@/lib/csv";
+import { BatchGroupImport } from "@/components/verification/batch-group-import";
+
+/** Non-email CSV fields preserved per job so leads keep their attributes. */
+type StagedRow = {
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  practiceName: string | null;
+  phone: string | null;
+  customField1: string | null;
+  customField2: string | null;
+};
 
 type Stats = {
   total: number;
@@ -50,10 +63,19 @@ export function VerificationBulk({
 
   // Parsed-but-not-yet-submitted addresses: the upload/validate step creates
   // ZERO batches and ZERO jobs. Only "Verify File" (createBatch) does.
-  const [staged, setStaged] = useState<{ filename: string; emails: string[]; source: "file" | "text" } | null>(null);
+  const [staged, setStaged] = useState<{
+    filename: string;
+    emails: string[];
+    source: "file" | "text";
+    rows: StagedRow[];
+  } | null>(null);
   const [creating, setCreating] = useState(false);
   const [starting, setStarting] = useState(false);
   const [batchId, setBatchId] = useState<string | null>(null);
+  // The batch the "Verification batch" panel follows (created or reopened
+  // from the recent-batches list) — survives the Start step clearing the
+  // per-step batchId above.
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
 
   const [rows, setRows] = useState<Row[]>([]);
   const [total, setTotal] = useState(0);
@@ -120,7 +142,14 @@ export function VerificationBulk({
    * nothing — no batch, no job, no engine call. `invalid` counts format
    * rejects both from the CSV pre-pass and from a pasted list.
    */
-  function stageParsed(raw: string[], csvInvalid: number, csvDuplicates: number, source: "file" | "text", filename: string) {
+  function stageParsed(
+    raw: string[],
+    csvInvalid: number,
+    csvDuplicates: number,
+    source: "file" | "text",
+    filename: string,
+    rows: StagedRow[] = [],
+  ) {
     const seen = new Set<string>();
     const unique: string[] = [];
     let invalid = csvInvalid;
@@ -138,12 +167,13 @@ export function VerificationBulk({
     }
     const total = raw.length + csvInvalid + csvDuplicates;
     setBatchId(null);
+    setActiveBatchId(null);
     if (unique.length === 0) {
       setStaged(null);
       setSubmitMessage(`Found ${total} addresses: 0 valid, ${duplicates} duplicates, ${invalid} invalid format. Nothing to verify.`);
       return;
     }
-    setStaged({ filename, emails: unique, source });
+    setStaged({ filename, emails: unique, source, rows });
     setSubmitMessage(
       `Found ${total} addresses: ${unique.length} valid, ${duplicates} duplicates, ${invalid} invalid format. ` +
         `Nothing queued yet.`,
@@ -163,8 +193,33 @@ export function VerificationBulk({
         setSubmitMessage(parsed.error.issues[0]?.message ?? "Invalid file");
         return;
       }
-      const fromCsv = parseEmailList(parsed.data.csv ?? csv);
-      stageParsed(fromCsv.emails, fromCsv.invalid, fromCsv.duplicates, "file", file.name);
+      const csvText = parsed.data.csv ?? csv;
+      const fromCsv = parseEmailList(csvText);
+
+      // Capture the CSV's non-email columns (first/last name, practice,
+      // phone, custom fields) so eligible results can later be imported as
+      // leads with their original attributes. First row wins per address,
+      // exactly like the CSV importer. This is metadata only — verification
+      // itself still parses just the Email column.
+      const rows: StagedRow[] = [];
+      const seenRow = new Set<string>();
+      for (const candidate of parseCsv(csvText).candidates) {
+        if (candidate.errors.length > 0) continue;
+        const email = candidate.data.email.toLowerCase();
+        if (seenRow.has(email)) continue;
+        seenRow.add(email);
+        rows.push({
+          email,
+          firstName: candidate.data.firstName,
+          lastName: candidate.data.lastName,
+          practiceName: candidate.data.practiceName,
+          phone: candidate.data.phone,
+          customField1: candidate.data.customField1,
+          customField2: candidate.data.customField2,
+        });
+      }
+
+      stageParsed(fromCsv.emails, fromCsv.invalid, fromCsv.duplicates, "file", file.name, rows);
       setEmails("");
     } catch (err) {
       setSubmitMessage(`Error: ${err instanceof Error ? err.message : "file could not be read"}`);
@@ -202,10 +257,18 @@ export function VerificationBulk({
     setCreating(true);
     setSubmitMessage(null);
     try {
+      const payload: Record<string, unknown> = {
+        filename: staged.filename,
+        emails: staged.emails,
+        force,
+      };
+      // The captured CSV columns ride along so the completed batch can
+      // create leads with their original attributes.
+      if (staged.rows.length > 0) payload.rows = staged.rows;
       const res = await fetch("/api/email-verification/batches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: staged.filename, emails: staged.emails, force }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({} as Record<string, unknown>));
       if (!res.ok) {
@@ -220,6 +283,7 @@ export function VerificationBulk({
         .join(", ");
       setStaged(null);
       setBatchId(String(data.batchId));
+      setActiveBatchId(String(data.batchId));
       setSubmitMessage(
         `Batch ready: ${data.created} addresses${skipped ? ` (${skipped})` : ""}. ` +
           `Nothing runs until you start it.`,
@@ -357,6 +421,10 @@ export function VerificationBulk({
           {submitMessage ? <span className="text-sm text-slate-600">{submitMessage}</span> : null}
         </div>
       </div>
+
+      {/* Follow the created/reopened batch to completion, then import eligible
+          results into a group. */}
+      <BatchGroupImport batchId={activeBatchId} onSelectBatch={setActiveBatchId} />
 
       {/* Results */}
       <div className="rounded-xl border border-slate-200">

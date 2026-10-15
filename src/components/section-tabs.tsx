@@ -5,19 +5,32 @@ export interface SectionTab {
   label: string;
 }
 
+/**
+ * Extra query parameters to carry across tab links (e.g. a range filter). Any
+ * entry with an `undefined` value is dropped so the URL stays clean.
+ */
+export type SectionQuery = Record<string, string | undefined>;
+
 export function SectionTabs({
   baseUrl,
   tabs,
   active,
+  query,
 }: {
   baseUrl: string;
   tabs: SectionTab[];
   active: string;
+  query?: SectionQuery;
 }) {
+  const extra = Object.entries(query ?? {})
+    .filter(([, v]) => v !== undefined && v !== "")
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v as string)}`)
+    .join("&");
   return (
     <div className="mb-6 inline-flex gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
       {tabs.map((t, i) => {
-        const href = i === 0 ? baseUrl : `${baseUrl}?tab=${t.key}`;
+        const params = [i === 0 ? "" : `tab=${t.key}`, extra].filter(Boolean).join("&");
+        const href = params ? `${baseUrl}?${params}` : baseUrl;
         const isActive = t.key === active;
         return (
           <Link

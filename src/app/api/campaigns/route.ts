@@ -4,6 +4,7 @@ import { campaignCreateSchema } from "@/lib/validation";
 import { groupLeadWhere } from "@/lib/groups";
 import { assertSameOrigin, badRequest, forbidden, jsonResponse, notFound } from "@/lib/http";
 import type { RecipientStatus } from "@/lib/campaigns";
+import { normalizeFollowUpSteps, validateFollowUpSteps } from "@/lib/followups/plan";
 
 export async function GET() {
   const session = await getSession();
@@ -161,6 +162,30 @@ export async function POST(req: Request) {
         : "Import leads before creating a campaign",
     );
 
+  // Follow-up sequence (additive). Normalise + validate BEFORE creating the
+  // campaign so a bad sequence never leaves a half-configured campaign behind.
+  const followUpSteps = normalizeFollowUpSteps(parsed.data.followUps ?? []);
+  const followUpEnabled = Boolean(parsed.data.followUpEnabled) && followUpSteps.length > 0;
+  if (followUpEnabled) {
+    const check = validateFollowUpSteps(followUpSteps);
+    if (!check.ok) return badRequest(check.errors.join("; "));
+    const stepTemplateIds = Array.from(
+      new Set(followUpSteps.map((s) => s.templateId).filter((v): v is string => Boolean(v))),
+    );
+    const owned = await prisma.emailTemplate.findMany({
+      where: { id: { in: stepTemplateIds }, userId: session.sub },
+      select: { id: true },
+    });
+    if (owned.length !== stepTemplateIds.length) {
+      return badRequest("One or more follow-up templates were not found");
+    }
+  } else if (followUpSteps.length > 0) {
+    // Steps supplied but the sequence is disabled: reject rather than silently
+    // dropping configuration the operator clearly entered.
+    const check = validateFollowUpSteps(followUpSteps);
+    if (!check.ok) return badRequest(check.errors.join("; "));
+  }
+
   const campaign = await prisma.campaign.create({
     data: {
       userId: session.sub,
@@ -187,6 +212,20 @@ export async function POST(req: Request) {
       // Verification policy defaults to OFF in the schema — existing campaigns
       // and older clients keep their previous send behaviour.
       verificationPolicy: parsed.data.verificationPolicy ?? "OFF",
+      trackingEnabled: parsed.data.trackingEnabled ?? true,
+      linkTrackingEnabled: parsed.data.linkTrackingEnabled ?? false,
+      followUpEnabled,
+      ...(followUpSteps.length > 0
+        ? {
+            followUpSteps: {
+              create: followUpSteps.map((s) => ({
+                stepNumber: s.stepNumber,
+                templateId: s.templateId,
+                delayDays: s.delayDays,
+              })),
+            },
+          }
+        : {}),
       status: "draft",
     },
   });

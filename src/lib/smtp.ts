@@ -433,6 +433,20 @@ export async function sendSmtpMail(
      * Campaign sends omit this entirely, so their behaviour is unchanged.
      */
     headers?: Array<[string, string]>;
+    /**
+     * Explicit RFC 5322 Message-ID for this send (e.g.
+     * `<leo-<trackingId>@mailbox-domain>`). nodemailer would otherwise assign
+     * its own. Campaign sends omit this unless open/reply tracking is enabled
+     * for the campaign, so untracked sends keep nodemailer's default.
+     */
+    messageId?: string;
+    /**
+     * Threading headers for follow-up sends. Passed straight to nodemailer so
+     * the message lands in the same conversation as the preceding one. Initial
+     * campaign sends omit these, so their output is unchanged.
+     */
+    inReplyTo?: string;
+    references?: string;
   }
 ): Promise<SmtpSendResult> {
   const transporter = buildTransporter(account);
@@ -455,6 +469,9 @@ export async function sendSmtpMail(
       html: msg.html,
       text: msg.text,
       replyTo: msg.replyTo,
+      ...(msg.messageId ? { messageId: msg.messageId } : {}),
+      ...(msg.inReplyTo ? { inReplyTo: msg.inReplyTo } : {}),
+      ...(msg.references ? { references: msg.references } : {}),
       ...(extra.length > 0 ? { headers: extra } : {}),
     });
 

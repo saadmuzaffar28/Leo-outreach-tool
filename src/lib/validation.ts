@@ -78,10 +78,29 @@ export const campaignCreateSchema = z
       .array(z.string().min(1, "Mailbox id cannot be empty"))
       .max(100, "Too many mailboxes")
       .optional(),
+    // Tracking: disabled (false) means "do not inject the tracking pixel / do not
+    // write custom Message-ID headers for this campaign". The master switch
+    // OPEN_TRACKING_ENABLED still takes precedence at send time.
+    trackingEnabled: z.boolean().optional(),
+    // Link/click tracking is a SEPARATE opt-in (default false). The master
+    // switch LINK_TRACKING_ENABLED still takes precedence at send time.
+    linkTrackingEnabled: z.boolean().optional(),
     // Email verification send-gate. Defaults to OFF when absent, so callers
     // that never heard of verification behave exactly as before (Phase 13).
     verificationPolicy: z
       .enum(["OFF", "WARN", "BLOCK_INVALID", "BLOCK_INVALID_AND_RISKY"])
+      .optional(),
+    // Automated follow-up sequence (additive). Omitted / false => the campaign
+    // behaves exactly as before (initial email only).
+    followUpEnabled: z.boolean().optional(),
+    followUps: z
+      .array(
+        z.object({
+          templateId: z.string().min(1).optional(),
+          delayDays: z.coerce.number().int().min(1).max(365).optional(),
+        }),
+      )
+      .max(5, "At most 5 follow-ups are allowed")
       .optional(),
   })
   .superRefine((v, ctx) => {
@@ -123,12 +142,28 @@ export const campaignUpdateSchema = z
     verificationPolicy: z
       .enum(["OFF", "WARN", "BLOCK_INVALID", "BLOCK_INVALID_AND_RISKY"])
       .optional(),
+    trackingEnabled: z.boolean().optional(),
+    linkTrackingEnabled: z.boolean().optional(),
+    followUpEnabled: z.boolean().optional(),
+    followUps: z
+      .array(
+        z.object({
+          templateId: z.string().min(1).optional(),
+          delayDays: z.coerce.number().int().min(1).max(365).optional(),
+        }),
+      )
+      .max(5, "At most 5 follow-ups are allowed")
+      .optional(),
   })
   .refine(
     (v) =>
       v.templateId !== undefined ||
       v.smtpAccountIds !== undefined ||
-      v.verificationPolicy !== undefined,
+      v.verificationPolicy !== undefined ||
+      v.trackingEnabled !== undefined ||
+      v.linkTrackingEnabled !== undefined ||
+      v.followUpEnabled !== undefined ||
+      v.followUps !== undefined,
     { message: "Nothing to update" },
   );
 
@@ -163,6 +198,17 @@ export const verificationBulkSchema = z
     message: "Provide emails or CSV content",
   });
 
+/** One captured CSV row attached to a batch job (for later group import). */
+export const verificationBatchSourceRowSchema = z.object({
+  email: z.string().trim().min(1, "Row email is required").max(320),
+  firstName: z.string().max(200, "First name is too long").nullish(),
+  lastName: z.string().max(200, "Last name is too long").nullish(),
+  practiceName: z.string().max(300, "Practice name is too long").nullish(),
+  phone: z.string().max(50, "Phone is too long").nullish(),
+  customField1: z.string().max(500, "Custom field is too long").nullish(),
+  customField2: z.string().max(500, "Custom field is too long").nullish(),
+});
+
 /** POST /api/email-verification/batches — "Verify File" (Phase 2). */
 export const verificationBatchCreateSchema = z.object({
   filename: z.string().trim().min(1, "Filename is required").max(255),
@@ -172,7 +218,19 @@ export const verificationBatchCreateSchema = z.object({
     .min(1, "No valid addresses to verify")
     .max(10_000, "Too many emails per batch (max 10,000)"),
   force: z.boolean().optional(),
+  // Structured CSV rows preserved per job for the group-import step.
+  rows: z.array(verificationBatchSourceRowSchema).max(10_000, "Too many rows per batch (max 10,000)").optional(),
 });
+
+/** POST /api/email-verification/batches/:batchId/add-to-group */
+export const batchAddToGroupSchema = z
+  .object({
+    groupId: z.string().trim().min(1, "Group id is required").max(120).optional(),
+    newGroupName: z.string().trim().min(1, "Group name is required").max(120).optional(),
+  })
+  .refine((v) => Boolean(v.groupId) !== Boolean(v.newGroupName), {
+    message: "Provide exactly one of groupId or newGroupName",
+  });
 
 /** GET /api/email-verification/list — filters for the bulk UI. */
 export const verificationListQuerySchema = z.object({

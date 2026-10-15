@@ -17,8 +17,13 @@ describe("encryption", () => {
 
   it("rejects tampered payloads", () => {
     const enc = encrypt("hello");
-    const tampered = enc.slice(0, -2) + "ff";
-    expect(() => decrypt(tampered)).toThrow();
+    // Flip the first hex digit of the auth tag. Doing it here (rather than
+    // rewriting the tail of the whole string) is deterministic: the previous
+    // form could rewrite the final byte to the same value and silently pass.
+    const [iv, tag, data] = enc.split(":");
+    const flippedTag = (tag[0] === "0" ? "1" : "0") + tag.slice(1);
+    expect(flippedTag).not.toBe(tag);
+    expect(() => decrypt([iv, flippedTag, data].join(":"))).toThrow();
   });
 
   it("encryptTokens/decryptAccount round-trip", () => {

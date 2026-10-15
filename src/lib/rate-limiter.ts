@@ -71,3 +71,10 @@ export class SendRateLimiter {
 
 export const effectiveMessagesPerMinute = (policy: SendRatePolicy): number =>
   Math.min(policy.messagesPerMinute, Math.floor(60 / Math.max(1, policy.minDelaySeconds)));
+
+/**
+ * The single process-wide limiter shared by the initial-send and follow-up
+ * paths. Both run in the same worker process, so they must draw from ONE
+ * budget — otherwise a follow-up could bypass the campaign rate limit.
+ */
+export const sendRateLimiter = new SendRateLimiter();

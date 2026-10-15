@@ -77,10 +77,9 @@ describe("Gmail authentication", () => {
     expect(opts.access_type).toBe("offline");
     expect(opts.scope).toContain("https://www.googleapis.com/auth/gmail.send");
     expect(opts.scope).toContain("https://www.googleapis.com/auth/gmail.settings.basic");
-    // No scope beyond the two the app already used.
-    expect((opts.scope as string[]).length).toBe(4); // send, settings.basic, openid, email
+    expect(opts.scope).toContain("https://www.googleapis.com/auth/gmail.readonly");
+    expect((opts.scope as string[]).length).toBe(5); // send, settings.basic, gmail.readonly, openid, email
   });
-
   it("refreshes near-expired access tokens and encrypts the new credentials", async () => {
     const account = {
       id: "acc-1",

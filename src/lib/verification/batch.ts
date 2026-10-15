@@ -81,6 +81,28 @@ export interface CreateBatchInput {
   emails: string[];
   /** Re-verify even when a fresh cached result exists. */
   force?: boolean;
+  /**
+   * Optional structured CSV rows captured at upload. Matched to jobs by
+   * normalized email so the later "add eligible results to a group" step can
+   * create leads with the original attributes. Verification never reads them.
+   */
+  rows?: BatchSourceRow[];
+}
+
+/**
+ * The non-email columns of one CSV row, preserved per job for lead import.
+ * All optional: a missing value becomes an empty lead field, never a
+ * placeholder.
+ */
+export interface BatchSourceRow {
+  /** The address this row belongs to (matched after normalization). */
+  email: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  practiceName?: string | null;
+  phone?: string | null;
+  customField1?: string | null;
+  customField2?: string | null;
 }
 
 export interface CreateBatchOutcome {
@@ -106,6 +128,15 @@ export interface CreateBatchOutcome {
 export async function createVerificationBatch(userId: string, input: CreateBatchInput): Promise<CreateBatchOutcome> {
   const force = input.force === true;
   const filename = input.filename.trim();
+
+  // Capture the CSV rows by normalized email (first row wins, exactly like
+  // the CSV importer). This is metadata for the later group import — it has
+  // no effect on verification, and jobs without a row simply carry null.
+  const sourceByEmail = new Map<string, BatchSourceRow>();
+  for (const row of input.rows ?? []) {
+    const key = normalizeOrNull(row.email);
+    if (key && !sourceByEmail.has(key)) sourceByEmail.set(key, row);
+  }
 
   let invalidFormat = 0;
   let duplicates = 0;
@@ -140,13 +171,28 @@ export async function createVerificationBatch(userId: string, input: CreateBatch
       },
     });
     await tx.verificationJob.createMany({
-      data: unique.map((row) => ({
-        userId,
-        email: row.email,
-        normalizedEmail: row.normalizedEmail,
-        batchId: created.id,
-        force,
-      })),
+      data: unique.map((row) => {
+        const source = sourceByEmail.get(row.normalizedEmail);
+        const base = {
+          userId,
+          email: row.email,
+          normalizedEmail: row.normalizedEmail,
+          batchId: created.id,
+          force,
+        };
+        if (!source) return base;
+        return {
+          ...base,
+          source: {
+            firstName: source.firstName ?? "",
+            lastName: source.lastName ?? null,
+            practiceName: source.practiceName ?? null,
+            phone: source.phone ?? null,
+            customField1: source.customField1 ?? null,
+            customField2: source.customField2 ?? null,
+          },
+        };
+      }),
     });
     return created;
   });

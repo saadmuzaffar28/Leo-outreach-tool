@@ -66,6 +66,64 @@ const envSchema = z.object({
   EMAIL_VERIFICATION_DELAY_MS: z.coerce.number().int().min(0).max(60_000).default(500),
   /** Max retries for retryable failures (timeouts, 4xx, engine down). */
   EMAIL_VERIFICATION_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(2),
+  // -------------------------------------------------------------------------
+  // Campaign analytics: open tracking, reply detection, mailbox health.
+  // Every value has a safe default — existing deployments are unchanged.
+  // -------------------------------------------------------------------------
+  /// Master switch for the open-tracking pixel. Off = no pixel and no custom
+  /// Message-ID header anywhere, regardless of per-campaign settings.
+  OPEN_TRACKING_ENABLED: z
+    .string()
+    .default("true")
+    .transform((v) => v === "1" || v.toLowerCase() === "true"),
+  /// Master switch for the reply-sync worker (Gmail + IMAP polling).
+  REPLY_SYNC_ENABLED: z
+    .string()
+    .default("true")
+    .transform((v) => v === "1" || v.toLowerCase() === "true"),
+  /// Master switch for LINK/click tracking. Off (default) = no anchor
+  /// rewriting and no URL linkification anywhere, regardless of per-campaign
+  /// settings, so the outbound HTML is byte-identical to before this feature.
+  /// Enabling it also requires the per-campaign opt-in (Campaign.linkTrackingEnabled).
+  LINK_TRACKING_ENABLED: z
+    .string()
+    .default("false")
+    .transform((v) => v === "1" || v.toLowerCase() === "true"),
+  /// Optional custom tracking subdomain (e.g. "track.collabrevsolutions.com").
+  /// When set, the open pixel and click URLs are built on this host instead of
+  /// APP_URL. It must CNAME to this application's host and serve HTTPS; the
+  /// Mailbox Health page verifies exactly that. Empty = use APP_URL.
+  TRACKING_DOMAIN: z.string().default(""),
+
+  /// Seconds between reply-sync worker ticks.
+  REPLY_SYNC_INTERVAL_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  /// How far back a mailbox's FIRST sync scans (days) when no checkpoint
+  /// exists. Later syncs resume from the checkpoint.
+  REPLY_BACKFILL_DAYS: z.coerce.number().int().min(1).max(30).default(3),
+  /// Detailed open/reply/bounce event rows older than this are purged by the
+  /// reply-sync worker (bounded retention). Aggregate counts are recomputed
+  /// live and are unaffected by purging.
+  TRACKING_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(180),
+  /// Burst-dedupe window: repeated pixel requests from the SAME requester
+  /// within this many seconds count as one open event (documented policy at
+  /// src/lib/analytics/opens.ts). 0 disables the dedupe entirely.
+  OPEN_DEDUPE_WINDOW_SECONDS: z.coerce.number().int().min(0).max(3600).default(60),
+  /// DKIM selector used for DNS diagnostics ("default" is the most common
+  /// provider default; override per domain with LEO_DKIM_SELECTORS).
+  DKIM_SELECTOR: z.string().default("default"),
+  /// Optional JSON map of domain -> DKIM selector, e.g.
+  /// {"starbilling.example":"k1","other.com":"s1"}.
+  LEO_DKIM_SELECTORS: z.string().default("{}"),
+  /// Minimum accepted sends within the health window before a mailbox health
+  /// score is shown; below this the UI says "Not enough data".
+  LEO_MAILBOX_MIN_ATTEMPTS: z.coerce.number().int().min(1).max(10_000).default(30),
+  /// Observation window (days) for mailbox health signals.
+  LEO_HEALTH_WINDOW_DAYS: z.coerce.number().int().min(1).max(90).default(14),
+  /// Heuristic thresholds for the mailbox health score — documented, tunable,
+  /// NOT a guarantee of provider reputation or inbox placement.
+  LEO_HEALTH_HARD_BOUNCE_MAX: z.coerce.number().min(0).max(1).default(0.05),
+  LEO_HEALTH_SOFT_BOUNCE_MAX: z.coerce.number().min(0).max(1).default(0.10),
+  LEO_HEALTH_SEND_FAIL_MAX: z.coerce.number().min(0).max(1).default(0.08),
 });
 
 function loadEnv() {

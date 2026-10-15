@@ -225,6 +225,7 @@ model EmailTemplate {
   useSignature      Boolean    @default(true)
   isActive          Boolean    @default(true)
   campaigns         Campaign[]
+  followUpSteps     FollowUpStep[]
   user              User       @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
@@ -254,6 +255,23 @@ model Campaign {
   /// Default OFF: campaigns created before this field existed keep their
   /// exact previous behaviour (no verification check at send time).
   verificationPolicy String              @default("OFF")
+  /// Per-campaign opt-in for open/reply tracking. When FALSE the send path
+  /// adds NO tracking pixel and NO custom Message-ID header, so the outbound
+  /// message is built exactly as it was before tracking existed. Default TRUE
+  /// preserves the historical behaviour for pre-existing campaigns (they were
+  /// never tracking, so nothing changes until they are re-started).
+  trackingEnabled  Boolean              @default(true)
+  /// Per-campaign opt-in for LINK/click tracking. Default FALSE: rewriting
+  /// anchors and linkifying bare URLs changes the outbound HTML, so it is only
+  /// ever applied when this is explicitly enabled AND the master switch
+  /// LINK_TRACKING_ENABLED is on. Off ⇒ the message is built exactly as before.
+  linkTrackingEnabled Boolean           @default(false)
+  /// Follow-up sequence opt-in. FALSE (default) => this campaign behaves
+  /// EXACTLY as before this feature: the initial email only, no new code path.
+  followUpEnabled    Boolean              @default(false)
+  /// Sequence-level pause. TRUE = stop scheduling/sending follow-ups for this
+  /// campaign without touching the initial send or the campaign's own status.
+  followUpPaused     Boolean              @default(false)
   googleAccount      GoogleAccount?      @relation(fields: [googleAccountId], references: [id])
   microsoftAccount   MicrosoftAccount?   @relation(fields: [microsoftAccountId], references: [id])
   recipientGroup     Group?              @relation(fields: [recipientGroupId], references: [id])
@@ -262,6 +280,8 @@ model Campaign {
   user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   recipients         CampaignRecipient[]
   sendingAccounts    CampaignSendingAccount[]
+  followUpSteps      FollowUpStep[]
+  followUpJobs       FollowUpJob[]
 
   @@index([userId])
   @@index([status])
@@ -311,6 +331,23 @@ model CampaignRecipient {
   // or a Gmail/Outlook campaign.
   smtpAccountId   String?
   smtpAccount     SmtpAccount?  @relation(fields: [smtpAccountId], references: [id], onDelete: SetNull)
+  /// Unique, unguessable open-tracking token (192-bit base64url). Assigned once
+  /// when the recipient is seeded at campaign start; retries reuse the same
+  /// token, so a retry can never create a duplicate tracking record.
+  trackingId      String?       @unique
+  /// Our own RFC 5322 Message-ID header written on this recipient's send
+  /// (e.g. `<leo-<trackingId>@mailbox-domain>`). Persisted on success so the
+  /// reply poller can match an inbound In-Reply-To/References back to exactly
+  /// this recipient. NULL = tracking disabled or send never succeeded.
+  trackingMessageId String?
+  /// Gmail thread id of the initial send (returned by the Gmail API), reused so
+  /// follow-ups land in the SAME conversation. NULL = not a Gmail send.
+  googleThreadId    String?
+  /// Durable manual stop: when set, the worker schedules NO further follow-up
+  /// step for this recipient and any pending job is cancelled. NULL = active.
+  followUpStoppedAt DateTime?
+  followUpStopReason String?
+  followUpJobs      FollowUpJob[]
 
   @@unique([campaignId, recipient])
   @@index([campaignId])
@@ -446,6 +483,12 @@ model VerificationJob {
   /// Lease expiry: a crashed worker's job becomes reclaimable after this.
   leaseExpiresAt  DateTime?
   lastError       String?
+  /// Source CSV row captured at batch creation (first/last name, practice,
+  /// phone, custom fields) so eligible results can later be imported as
+  /// leads with their original attributes preserved. Null for pasted lists
+  /// and legacy jobs — those import with email only. Verification never
+  /// reads this column.
+  source          Json?
   verificationId  String?
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
@@ -724,4 +767,296 @@ model WarmupDailyUsage {
 
   @@unique([mailboxId, date])
   @@index([userId, date])
+}
+
+/// One recorded request against an open-tracking pixel that passed the
+/// documented dedupe policy (see src/lib/analytics/opens.ts).
+///
+/// "UNIQUE opens" = distinct recipients with at least one row here. "TOTAL
+/// opens" = every row. `kind` is the UA-only heuristic classification:
+///   human     — plausible mail client / browser User-Agent
+///   automated — known bot / crawler / scanner / headless UA
+///   unknown   — no User-Agent at all (image proxies, privacy proxies)
+/// No email addresses, no raw IPs and no message content are stored — only an
+/// HMAC of the requester identity used for the burst-dedupe window.
+///
+/// Deliberately no Prisma relations: these rows are append-only analytics
+/// that must survive recipient/campaign deletion (historical data is never
+/// deleted by this feature), and ownership is enforced by `userId` scoping in
+/// every query (same pattern as VerificationBatch).
+model EmailOpenEvent {
+  id            String    @id @default(cuid())
+  userId        String
+  campaignId    String
+  recipientId   String
+  /// smtp | google | microsoft — the sending mailbox provider.
+  provider      String
+  /// Sending mailbox id (SmtpAccount / GoogleAccount / MicrosoftAccount).
+  mailboxId     String?
+  /// human | automated | unknown
+  kind          String    @default("unknown")
+  /// Follow-up sequence step (1..5) that produced this event; NULL = the
+  /// initial campaign email (or an event predating this feature).
+  followUpStep  Int?
+  /// HMAC(SESSION_SECRET, IP) — used only to collapse same-requester bursts.
+  requesterHash String?
+  createdAt     DateTime  @default(now())
+
+  @@index([campaignId, createdAt])
+  @@index([recipientId, createdAt])
+  @@index([userId, createdAt])
+  @@index([mailboxId, createdAt])
+  @@index([createdAt])
+}
+
+/// One recorded LINK/click request that passed the documented dedupe policy
+/// (see src/lib/analytics/clicks.ts).
+///
+/// The redirect endpoint only follows destinations whose signature validates
+/// against SESSION_SECRET, so a third party cannot turn it into an open
+/// redirect. `destination` stores the ORIGINAL target URL that was embedded in
+/// the email (http/https only) so the UI can show "which link was clicked"
+/// without re-deriving it. "UNIQUE clicks" = distinct recipients with at least
+/// one row; "TOTAL clicks" = every row. `kind` uses the same UA-only heuristic
+/// as opens. No email addresses, raw IPs or message content are stored.
+///
+/// Same append-only, no-relations, `userId`-scoped pattern as EmailOpenEvent.
+model EmailClickEvent {
+  id            String    @id @default(cuid())
+  userId        String
+  campaignId    String
+  recipientId   String
+  /// smtp | google | microsoft — the sending mailbox provider.
+  provider      String
+  /// Sending mailbox id (SmtpAccount / GoogleAccount / MicrosoftAccount).
+  mailboxId     String?
+  /// Original (http/https) destination embedded in the email.
+  destination   String
+  /// human | automated | unknown
+  kind          String    @default("unknown")
+  /// Follow-up sequence step (1..5) that produced this event; NULL = initial.
+  followUpStep  Int?
+  /// HMAC(SESSION_SECRET, IP) — used only to collapse same-requester bursts.
+  requesterHash String?
+  createdAt     DateTime  @default(now())
+
+  @@index([campaignId, createdAt])
+  @@index([recipientId, createdAt])
+  @@index([userId, createdAt])
+  @@index([mailboxId, createdAt])
+  @@index([campaignId, destination])
+  @@index([createdAt])
+}
+
+/// One inbound message that the reply sync worker classified as a reply to a
+/// campaign send — or a reply-shaped message it could not attribute.
+///
+/// `matched=true` ⇒ campaignId/recipientId are set and the association came
+/// from OUR Message-ID token in the inbound In-Reply-To/References headers.
+/// `matched=false` (unmatchedReason set) ⇒ it looks like a reply (has
+/// In-Reply-To/References or a Re: subject) but carries no token we can
+/// attribute — kept for the "requires review" bucket, never auto-attributed.
+///
+/// The UNIQUE(provider, providerAccountId, externalId) constraint makes
+/// ingestion idempotent: re-scanning a mailbox can never double-count a
+/// message. Message BODIES are never read or stored; only sender, subject,
+/// ids, dates and reference headers.
+model EmailReplyEvent {
+  id                String    @id @default(cuid())
+  userId            String
+  campaignId        String?
+  recipientId       String?
+  /// gmail | imap
+  provider          String
+  /// googleAccountId (gmail) or SmtpAccount id (imap) the reply arrived in.
+  providerAccountId String
+  /// Provider-side dedupe key: Gmail message id, or the inbound RFC 5322
+  /// Message-ID (fallback: `imap:<account>:<uid>`).
+  externalId        String
+  messageHeaderId   String?
+  inReplyTo         String?
+  references        String?
+  sender            String
+  subject           String?
+  receivedAt        DateTime
+  matched           Boolean   @default(false)
+  /// no_reference | token_not_found | sender_is_mailbox — why it is unmatched.
+  unmatchedReason   String?
+  /// Follow-up sequence step (1..5) the attributed reply answered; NULL =
+  /// initial email or unattributed.
+  followUpStep      Int?
+  createdAt         DateTime  @default(now())
+
+  @@unique([provider, providerAccountId, externalId])
+  @@index([campaignId, receivedAt])
+  @@index([recipientId])
+  @@index([userId, createdAt])
+  @@index([providerAccountId, receivedAt])
+  @@index([createdAt])
+}
+
+/// A confirmed delivery failure backed by sender-server evidence.
+///
+/// Today the only source is the SMTP path where the server REFUSED the
+/// envelope recipient (nodemailer `rejected`) — a per-address rejection the
+/// server itself reported, NOT a generic send error. A failure before
+/// acceptance (auth, TLS, connection, quota) is a SEND FAILURE and never
+/// becomes a BounceEvent. Gmail/Graph have no inbound bounce feed with the
+/// scopes granted, so their bounce outcomes are shown as unavailable rather
+/// than guessed.
+///
+/// kind: hard | soft | other — from the server reply code (see
+/// classifySmtpBounce). (recipientId, dedupeKey) is unique so retries and
+/// repeated notifications never inflate bounce counts.
+model BounceEvent {
+  id          String   @id @default(cuid())
+  userId      String
+  campaignId  String?
+  recipientId String
+  /// smtp (the only evidence-backed source today).
+  provider    String
+  /// Sending mailbox id that produced the rejection.
+  mailboxId   String?
+  /// hard | soft | other
+  kind        String
+  /// Short SMTP code only (e.g. "550" / "5.1.1") — never the raw server reply.
+  code        String?
+  /// smtp_rejected
+  source      String
+  /// Idempotency key, e.g. `smtp:3` (attempt number).
+  dedupeKey   String
+  /// Follow-up sequence step (1..5) that bounced; NULL = initial email.
+  followUpStep Int?
+  at          DateTime @default(now())
+
+  @@unique([recipientId, dedupeKey])
+  @@index([campaignId, at])
+  @@index([userId, at])
+  @@index([mailboxId, at])
+  @@index([at])
+}
+
+/// Last successful (or failed) inbound reply sync per provider mailbox.
+/// The reply poller reads this to know where to resume, and the Mailbox
+/// Health page reads `lastSyncedAt` / `syncState` to show "Last successful
+/// inbound sync" and to surface sync errors without crashing the worker.
+model MailboxSyncCheckpoint {
+  id                String    @id @default(cuid())
+  userId            String
+  /// gmail | imap
+  provider          String
+  /// googleAccountId (gmail) or SmtpAccount id (imap).
+  providerAccountId String
+  /// ok | error | unavailable
+  syncState         String    @default("ok")
+  lastSyncedAt      DateTime?
+  lastError         String?
+  lastErrorAt       DateTime?
+  /// Gmail search pagination cursor (nextPageToken).
+  lastCursor        String?
+  /// IMAP: highest INBOX UID already processed.
+  lastUid           Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+// ===========================================================================
+// Automated multi-step follow-up sequences.
+//
+// Additive to the existing campaign system: when `Campaign.followUpEnabled`
+// is FALSE nothing here is ever read or written, so campaigns are byte-for-byte
+// unchanged. A follow-up is only ever scheduled from the SUCCESSFUL send of the
+// preceding message, reuses the recipient's frozen sending mailbox, and is
+// re-gated (reply / bounce / suppression / cancellation) immediately before it
+// is claimed.
+// ===========================================================================
+
+/// Ordered configuration of a campaign's follow-up sequence (max 5).
+///
+/// `delayDays` is the gap AFTER the previous step's *successful send* — for
+/// step 1 that is the initial campaign email. It is deliberately NOT a fixed
+/// calendar day from campaign creation, so pauses, retries and provider
+/// backoff never cause a follow-up to fire early.
+model FollowUpStep {
+  id         String   @id @default(cuid())
+  campaignId String
+  /// 1-based position in the sequence (1..5), unique per campaign.
+  stepNumber Int
+  /// Template to send for this step. Referenced (not copied) so an UNSENT step
+  /// can be edited; the content actually sent is snapshotted onto the job.
+  templateId String?
+  /// Days to wait after the previous step's successful send before this step.
+  delayDays  Int      @default(14)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  campaign   Campaign      @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  template   EmailTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  jobs       FollowUpJob[]
+
+  @@unique([campaignId, stepNumber])
+  @@index([campaignId])
+  @@index([templateId])
+}
+
+/// Per-recipient progress for one follow-up step.
+///
+/// There is AT MOST ONE non-terminal job per recipient at a time: step N+1 is
+/// created only after step N is marked `sent`. That single-outstanding-job rule
+/// is what makes ordering and spacing survive restarts — an overdue job is sent
+/// once, and the next is scheduled relative to ITS actual send time.
+///
+/// status: pending | sending | sent | failed | skipped | cancelled
+///   pending   — created, scheduledFor in the future (a.k.a. "scheduled")
+///   sending   — atomically claimed by the worker (lease held)
+///   sent      — accepted by the provider
+///   failed    — permanent send failure (retries exhausted)
+///   skipped   — deliberately not sent at claim time (e.g. suppressed/verification)
+///   cancelled — a stop condition applied (reply/bounce/unsubscribe/manual/pause)
+model FollowUpJob {
+  id            String    @id @default(cuid())
+  campaignId    String
+  recipientId   String
+  /// 1-based step number this job fulfils.
+  stepNumber    Int
+  status        String    @default("pending")
+  /// When the job becomes eligible to send. Anchored to the preceding send.
+  scheduledFor  DateTime
+  /// Actual provider-accepted send time (NULL until sent).
+  sentAt        DateTime?
+  attempts      Int       @default(0)
+  /// Lease expiry for the atomic claim (covers a crashed worker).
+  leaseUntil    DateTime?
+  lastError     String?
+  /// Why a pending job was cancelled/skipped (machine reason + detail).
+  cancelledReason String?
+  subject       String?
+  /// smtp | google | microsoft actually used (== recipient's frozen mailbox).
+  provider      String?
+  /// Sending mailbox id actually used (never re-assigned between steps).
+  mailboxId     String?
+  /// Our RFC 5322 Message-ID for this follow-up (threading chain).
+  messageId     String?
+  /// Provider-side id of this follow-up send (Gmail id / SMTP Message-ID).
+  providerMessageId String?
+  /// The Message-ID this follow-up answered (In-Reply-To), for audit.
+  inReplyTo     String?
+  /// Immutable copy of the template content actually sent.
+  templateSnapshot Json?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  campaign      Campaign          @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  recipient     CampaignRecipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  step          FollowUpStep?     @relation(fields: [followUpStepId], references: [id], onDelete: SetNull)
+  followUpStepId String?
+
+  /// Prevents a recipient from ever having two jobs for the same step, which is
+  /// the database-level guarantee against duplicate follow-up sends.
+  @@unique([recipientId, stepNumber])
+  @@index([status, scheduledFor])
+  @@index([campaignId, status])
+  @@index([recipientId])
+  @@index([followUpStepId])
 }

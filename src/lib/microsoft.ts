@@ -298,6 +298,14 @@ export async function sendMicrosoftMail(
       { name: "List-Unsubscribe-Post", value: "List-Unsubscribe=One-Click" },
     );
   }
+  // Threading for follow-ups: Graph delivers these as real RFC 5322 headers so
+  // Outlook files the message in the same conversation. Absent on initial sends.
+  if (msg.inReplyTo) {
+    internetMessageHeaders.push({ name: "In-Reply-To", value: msg.inReplyTo });
+  }
+  if (msg.references) {
+    internetMessageHeaders.push({ name: "References", value: msg.references });
+  }
 
   const payload: Record<string, unknown> = {
     message: {

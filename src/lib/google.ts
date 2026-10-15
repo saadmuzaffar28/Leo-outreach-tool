@@ -8,7 +8,11 @@ import { buildRawMessage } from "@/lib/message";
 
 export const GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
 export const GMAIL_SETTINGS_BASIC_SCOPE = "https://www.googleapis.com/auth/gmail.settings.basic";
-export const OAUTH_SCOPES = [GMAIL_SEND_SCOPE, GMAIL_SETTINGS_BASIC_SCOPE, "openid", "email"];
+/** Read-only inbox access — required for reply synchronization. Granted to NEW
+ *  connections only; legacy accounts keep their stored send-only scopes and
+ *  reply sync marks them "unavailable" until they reconnect. */
+export const GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+export const OAUTH_SCOPES = [GMAIL_SEND_SCOPE, GMAIL_SETTINGS_BASIC_SCOPE, GMAIL_READ_SCOPE, "openid", "email"];
 
 export type GmailOAuthClient = InstanceType<typeof google.auth.OAuth2>;
 
@@ -197,6 +201,8 @@ export async function getAuthorizedOAuthClient(
 
 export interface SendResult {
   messageId: string;
+  /** Gmail thread id the message was filed under (for follow-up threading). */
+  threadId: string | null;
 }
 
 /** Sends a single message via the official Gmail API as the connected user. */
@@ -207,9 +213,15 @@ export async function sendMessage(
   const gmail = google.gmail({ version: "v1", auth: oauth });
   const response = await gmail.users.messages.send({
     userId: "me",
-    requestBody: { raw: buildRawMessage(msg) },
+    requestBody: {
+      raw: buildRawMessage(msg),
+      ...(msg.threadId ? { threadId: msg.threadId } : {}),
+    },
   });
-  return { messageId: response.data.id ?? "" };
+  return {
+    messageId: response.data.id ?? "",
+    threadId: response.data.threadId ?? null,
+  };
 }
 
 export async function fetchGmailProfile(oauth: GmailOAuthClient): Promise<string> {

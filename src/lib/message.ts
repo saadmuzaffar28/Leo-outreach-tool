@@ -8,6 +8,39 @@ export interface MailMessage {
   body: string;
   unsubscribeUrl: string | null;
   signatureHtml?: string | null;
+  /**
+   * Open-tracking pixel URL. When set, a 1x1 tracking pixel is appended to the
+   * HTML part ONLY — the plain-text part stays untouched, so plain-text
+   * clients and plain-text sends are never broken or tracked.
+   */
+  trackingUrl?: string | null;
+  /**
+   * Our own RFC 5322 Message-ID (e.g. `<leo-<trackingId>@mailbox-domain>`),
+   * used to correlate inbound replies via In-Reply-To/References headers.
+   * When absent the provider assigns its own Message-ID exactly as before.
+   */
+  messageId?: string | null;
+  /**
+   * Threading headers for FOLLOW-UP sends. When present, `In-Reply-To` and
+   * `References` are emitted so the follow-up appears in the same conversation
+   * as the preceding message. Absent for initial sends, so those messages are
+   * byte-identical to before this feature.
+   */
+  inReplyTo?: string | null;
+  references?: string | null;
+  /**
+   * Gmail thread id to post the message into (Gmail API `threadId`). Ignored by
+   * SMTP/Graph, which thread via In-Reply-To/References instead.
+   */
+  threadId?: string | null;
+  /**
+   * Optional LINK-tracking rewriter. When provided, every absolute http(s)
+   * link in the HTML part — existing `<a href>` anchors and bare URLs — is
+   * passed through it and replaced with the returned redirect URL. When absent
+   * (or null) the HTML is byte-identical to before this feature, and the
+   * plain-text part is NEVER rewritten either way.
+   */
+  linkRewriter?: ((url: string) => string) | null;
 }
 
 /**
@@ -82,6 +115,79 @@ export function appendEmailSignature(opts: {
   return `${opts.html}<br>${sig}`;
 }
 
+// Must match CLICK_URL_MARKER in src/lib/analytics/clicks.ts. Kept as a local
+// literal so message.ts stays pure (importing clicks.ts would pull Prisma into
+// every plain message build/test).
+const TRACKED_LINK_MARKER = "/api/tracking/click/";
+
+const ANCHOR_RE = /<a\b[\s\S]*?<\/a>/gi;
+const BARE_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
+
+function escapeAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Rewrites a single `<a …>` open tag's href when it is an untracked http(s) URL. */
+function rewriteAnchor(anchor: string, rewrite: (url: string) => string): string {
+  return anchor.replace(
+    /href\s*=\s*("([^"]*)"|'([^']*)')/i,
+    (full: string, _all: string, dq: string | undefined, sq: string | undefined) => {
+      const raw = dq ?? sq ?? "";
+      const real = decodeEntities(raw);
+      if (!/^https?:\/\//i.test(real)) return full;
+      if (real.includes(TRACKED_LINK_MARKER)) return full;
+      return `href="${escapeAttr(rewrite(real))}"`;
+    },
+  );
+}
+
+/** Linkifies bare http(s) URLs in a stretch of HTML text, trimming sentence punctuation. */
+function linkifyText(text: string, rewrite: (url: string) => string): string {
+  return text.replace(BARE_URL_RE, (match) => {
+    let url = match;
+    let trailing = "";
+    const punct = url.match(/[.,;:!?]+$/);
+    if (punct) {
+      trailing = punct[0];
+      url = url.slice(0, -punct[0].length);
+    }
+    // Drop unmatched trailing ")" — the URL is more likely inside a parenthetical.
+    while (url.endsWith(")") && (url.match(/\(/g)?.length ?? 0) < (url.match(/\)/g)?.length ?? 0)) {
+      trailing = `)${trailing}`;
+      url = url.slice(0, -1);
+    }
+    const real = decodeEntities(url);
+    if (!/^https?:\/\//i.test(real)) return match;
+    return `<a href="${escapeAttr(rewrite(real))}" style="color:inherit">${url}</a>${trailing}`;
+  });
+}
+
+/**
+ * Applies link tracking to a fully-built HTML body. Anchors are protected
+ * first (so their text or href is never re-linkified / nested), bare URLs are
+ * linkified only in text runs outside tags, then anchors are restored with
+ * their href rewritten. Already-tracked links are left alone, so the function
+ * is idempotent.
+ */
+export function applyLinkTracking(html: string, rewrite: (url: string) => string): string {
+  const anchors: string[] = [];
+  const protectedHtml = html.replace(ANCHOR_RE, (m) => {
+    anchors.push(m);
+    return `\u0000LEOANCHOR${anchors.length - 1}\u0000`;
+  });
+  const linkified = protectedHtml
+    .split(/(<[^>]*>)/)
+    .map((segment) => (segment.startsWith("<") ? segment : linkifyText(segment, rewrite)))
+    .join("");
+  return linkified.replace(/\u0000LEOANCHOR(\d+)\u0000/g, (_, index: string) =>
+    rewriteAnchor(anchors[Number(index)], rewrite),
+  );
+}
+
 function plainBody(message: MailMessage): string {
   const text = message.body.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const sig =
@@ -99,10 +205,18 @@ function htmlBody(message: MailMessage): string {
     /\n/g,
     "<br>",
   );
-  return appendEmailSignature({
+  const signed = appendEmailSignature({
     html: `<div>${escaped}</div>`,
     signatureHtml: message.signatureHtml ?? null,
   });
+  // Link tracking — HTML part only, and only when a rewriter was supplied.
+  // The plain-text part never passes through here, so it is never rewritten.
+  const linked = message.linkRewriter ? applyLinkTracking(signed, message.linkRewriter) : signed;
+  // Tracking pixel — HTML part only. 1x1 transparent, inline-styled so most
+  // image-blocking clients still render it as a legit 1x1 image. Plain text
+  // never sees this (plainBody does not call htmlBody).
+  if (!message.trackingUrl) return linked;
+  return `${linked}<img src="${message.trackingUrl}" width="1" height="1" alt="" style="border:0;display:block;width:1px;height:1px" />`;
 }
 
 /** Exported for Graph (Microsoft Outlook) sends. */
@@ -123,6 +237,11 @@ export function buildMessageText(msg: MailMessage): string {
   }
   headers.push(`To: <${msg.to}>`);
   headers.push(`Subject: ${encodeHeaderValue(msg.subject)}`);
+  if (msg.messageId) {
+    headers.push(`Message-ID: ${msg.messageId}`);
+  }
+  if (msg.inReplyTo) headers.push(`In-Reply-To: ${msg.inReplyTo}`);
+  if (msg.references) headers.push(`References: ${msg.references}`);
   headers.push(`MIME-Version: 1.0`);
   headers.push(`Content-Type: text/plain; charset=UTF-8`);
   headers.push(`Content-Transfer-Encoding: 8bit`);
@@ -145,6 +264,11 @@ export function buildMessageHtml(msg: MailMessage): string {
   }
   headers.push(`To: <${msg.to}>`);
   headers.push(`Subject: ${encodeHeaderValue(msg.subject)}`);
+  if (msg.messageId) {
+    headers.push(`Message-ID: ${msg.messageId}`);
+  }
+  if (msg.inReplyTo) headers.push(`In-Reply-To: ${msg.inReplyTo}`);
+  if (msg.references) headers.push(`References: ${msg.references}`);
   headers.push(`MIME-Version: 1.0`);
   headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
   if (msg.unsubscribeUrl) {

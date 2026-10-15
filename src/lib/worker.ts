@@ -28,6 +28,9 @@ import { resolveSignatureForSend } from "@/lib/signature";
 import { fillSubject, pickRecipientSender } from "@/lib/campaigns";
 import { campaignTemplateSource } from "@/lib/templates";
 import { decideSendError, type RetryPolicy } from "@/lib/send-queue";
+import { trackingMessageId } from "@/lib/analytics/tracking";
+import { buildClickUrl } from "@/lib/analytics/clicks";
+import { recordSmtpRejection } from "@/lib/analytics/bounces";
 import { logSendFailure } from "@/lib/redact";
 import {
   clearRateLimitState,
@@ -38,14 +41,18 @@ import {
   type SendProvider,
 } from "@/lib/quota";
 import { getSendSettings, type SendSettingsData } from "@/lib/settings";
-import { SendRateLimiter, type SendRatePolicy } from "@/lib/rate-limiter";
+import { sendRateLimiter, type SendRatePolicy } from "@/lib/rate-limiter";
+import { createFirstFollowUpJob } from "@/lib/followups/service";
+import { processDueFollowUps } from "@/lib/followups/worker";
 
 let shuttingDown = false;
 
 /** Lease length for an atomic recipient claim — covers a crashed worker. */
 const CLAIM_LEASE_MS = 10 * 60 * 1000;
 
-const limiter = new SendRateLimiter();
+// Shared with the follow-up send path (followups/worker) so both draw from ONE
+// per-account rate budget — a follow-up can never bypass the campaign limit.
+const limiter = sendRateLimiter;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -74,12 +81,34 @@ async function markRecipient(
     nextAttemptAt?: Date | null;
     sentAt?: Date;
     googleMessageId?: string;
+    googleThreadId?: string;
     subject?: string;
     isTest?: boolean;
     attempts?: number;
   },
 ): Promise<void> {
   await prisma.campaignRecipient.update({ where: { id }, data });
+}
+
+/**
+ * After an initial campaign email is ACCEPTED by the provider, open the
+ * recipient's follow-up sequence (step 1). No-op unless the campaign opted in,
+ * so campaigns without follow-ups are completely unaffected.
+ */
+async function scheduleFirstFollowUp(
+  campaign: { id: string; followUpEnabled: boolean },
+  recipientId: string,
+): Promise<void> {
+  if (!campaign.followUpEnabled) return;
+  try {
+    await createFirstFollowUpJob({
+      campaignId: campaign.id,
+      recipientId,
+      sentAt: new Date(),
+    });
+  } catch (err) {
+    console.error("[worker] failed to schedule first follow-up", err);
+  }
 }
 
 /**
@@ -376,6 +405,31 @@ export async function processDueRecipients(): Promise<number> {
         ? smtpSenderName(smtpAccount!)
         : rec.campaign.senderName?.trim() || env.SENDER_NAME;
 
+    // Tracking host: an explicit tracking subdomain when configured, else the
+    // app's own URL. Shared by the open pixel and the click redirect so both
+    // live on the same (ideally branded) host.
+    const trackingBase = (
+      env.TRACKING_DOMAIN.trim() ? `https://${env.TRACKING_DOMAIN.trim()}` : env.APP_URL
+    ).replace(/\/$/, "");
+
+    let trackingUrl: string | null = null;
+    let messageId: string | null = null;
+    const openTrackingOn = env.OPEN_TRACKING_ENABLED && rec.campaign.trackingEnabled;
+    if (openTrackingOn && rec.trackingId) {
+      trackingUrl = `${trackingBase}/api/tracking/open/${rec.trackingId}`;
+      messageId = trackingMessageId(rec.trackingId, fromEmail);
+    }
+
+    // Link tracking is opt-in TWICE (global master switch + per-campaign) and
+    // needs a per-recipient token to attribute a click. If any condition is
+    // false no rewriter is attached, so the HTML is built exactly as before.
+    let linkRewriter: ((url: string) => string) | null = null;
+    const recipientToken = rec.trackingId;
+    if (env.LINK_TRACKING_ENABLED && rec.campaign.linkTrackingEnabled && recipientToken) {
+      const token = recipientToken;
+      linkRewriter = (linkUrl: string) => buildClickUrl(trackingBase, token, linkUrl);
+    }
+
     const message: MailMessage = {
       fromName,
       fromEmail,
@@ -384,6 +438,9 @@ export async function processDueRecipients(): Promise<number> {
       body,
       unsubscribeUrl: buildUnsubscribeUrl(rec.campaign.userId, rec.recipient),
       signatureHtml,
+      ...(trackingUrl ? { trackingUrl } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(linkRewriter ? { linkRewriter } : {}),
     };
 
     // Test mode: process the queue exactly like live, but never call the provider.
@@ -400,10 +457,12 @@ export async function processDueRecipients(): Promise<number> {
         lastError: null,
         nextAttemptAt: null,
         isTest: true,
+        ...(openTrackingOn && rec.trackingId && messageId ? { trackingMessageId: messageId } : {}),
       });
       limiter.recordSend(account.id);
       runningSent.set(account.id, (runningSent.get(account.id) ?? sentToday) + 1);
       await incrementDailyCounter(provider, account.id, rec.campaign.userId, { kind: "sent", count: 1 });
+      await scheduleFirstFollowUp(rec.campaign, rec.id);
       processed++;
       continue;
     }
@@ -464,6 +523,7 @@ export async function processDueRecipients(): Promise<number> {
           googleMessageId: GRAPH_SENT_MARKER,
           lastError: null,
           nextAttemptAt: null,
+          ...(messageId ? { trackingMessageId: messageId } : {}),
         });
       } else if (provider === "smtp") {
         // Decrypt the SMTP credentials in memory, immediately before sending.
@@ -510,6 +570,14 @@ export async function processDueRecipients(): Promise<number> {
         // corruption that no later assertion would catch. Retrying cannot help
         // (the address itself was refused), so this is classified permanent.
         if (sendSummary.rejectedCount > 0) {
+          await recordSmtpRejection({
+            userId: rec.campaign.userId,
+            campaignId: rec.campaign.id,
+            recipientId: rec.id,
+            mailboxId: smtpAccount!.id,
+            attempts: attemptsUsed,
+            response: sendResult.response,
+          }).catch(() => undefined);
           throw new SmtpError(
             "INVALID_CONFIG",
             `SMTP server rejected ${sendSummary.rejectedCount} envelope recipient(s) for this message`,
@@ -523,16 +591,19 @@ export async function processDueRecipients(): Promise<number> {
           ...(sendSummary.messageId ? { googleMessageId: sendSummary.messageId } : {}),
           lastError: null,
           nextAttemptAt: null,
+          ...(messageId ? { trackingMessageId: messageId } : {}),
         });
       } else {
-        const { messageId } = await sendMessage(oauth!, message);
+        const sent = await sendMessage(oauth!, message);
         await markRecipient(rec.id, {
           status: "sent",
           subject,
           sentAt: new Date(),
-          googleMessageId: messageId,
+          googleMessageId: sent.messageId,
           lastError: null,
           nextAttemptAt: null,
+          ...(sent.threadId ? { googleThreadId: sent.threadId } : {}),
+          ...(messageId ? { trackingMessageId: messageId } : {}),
         });
       }
       await Promise.all([
@@ -541,6 +612,7 @@ export async function processDueRecipients(): Promise<number> {
       ]);
       limiter.recordSend(account.id);
       runningSent.set(account.id, (runningSent.get(account.id) ?? sentToday) + 1);
+      await scheduleFirstFollowUp(rec.campaign, rec.id);
       processed++;
     } catch (err) {
       await handleError(provider, rec.campaign.id, rec.id, account.id, rec.campaign.userId, err, attemptsUsed, settings);
@@ -646,24 +718,33 @@ async function handleError(
   }
 }
 
-/** Marks campaigns completed when every recipient is terminal. */
+/** Marks campaigns completed when every recipient is terminal AND, when the
+ * campaign has follow-ups, no follow-up job is still pending or sending. */
 export async function markCompletedCampaigns(): Promise<string[]> {
   const active = await prisma.campaign.findMany({
     where: { status: "active" },
-    select: { id: true },
+    select: { id: true, followUpEnabled: true },
   });
   const completed: string[] = [];
   for (const campaign of active) {
     const remaining = await prisma.campaignRecipient.count({
       where: { campaignId: campaign.id, status: { in: ["pending", "sending"] } },
     });
-    if (remaining === 0) {
-      await prisma.campaign.update({
-        where: { id: campaign.id },
-        data: { status: "completed", completedAt: new Date() },
+    if (remaining > 0) continue;
+    if (campaign.followUpEnabled) {
+      // A campaign is not "completed" while its sequence is still in flight:
+      // otherwise the follow-up worker (which only serves active campaigns)
+      // would never deliver the remaining steps.
+      const outstanding = await prisma.followUpJob.count({
+        where: { campaignId: campaign.id, status: { in: ["pending", "sending"] } },
       });
-      completed.push(campaign.id);
+      if (outstanding > 0) continue;
     }
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { status: "completed", completedAt: new Date() },
+    });
+    completed.push(campaign.id);
   }
   return completed;
 }
@@ -685,8 +766,10 @@ export async function runWorker(): Promise<void> {
   while (!shuttingDown) {
     try {
       const processed = await processDueRecipients();
+      const followUpsProcessed = await processDueFollowUps();
       const completed = await markCompletedCampaigns();
       if (processed > 0) console.log(`[worker] processed ${processed} recipient(s)`);
+      if (followUpsProcessed > 0) console.log(`[worker] processed ${followUpsProcessed} follow-up(s)`);
       for (const id of completed) console.log(`[worker] campaign ${id} completed`);
     } catch (err) {
       console.error("[worker] tick failed", err);

@@ -9,6 +9,7 @@ const NAV = [
   { href: "/templates", label: "Templates" },
   { href: "/campaigns", label: "Campaigns" },
   { href: "/warmup", label: "Warm-up" },
+  { href: "/mailboxes", label: "Mailboxes" },
 ];
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {

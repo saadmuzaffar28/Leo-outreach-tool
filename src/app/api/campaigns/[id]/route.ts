@@ -4,6 +4,8 @@ import { getSession, isOwner } from "@/lib/auth";
 import { campaignUpdateSchema } from "@/lib/validation";
 import { assertSameOrigin, badRequest, forbidden, jsonResponse, notFound } from "@/lib/http";
 import type { RecipientStatus } from "@/lib/campaigns";
+import { normalizeFollowUpSteps, validateFollowUpSteps } from "@/lib/followups/plan";
+import { replaceFollowUpSteps } from "@/lib/followups/service";
 
 const STATUS_KEYS: RecipientStatus[] = ["pending", "sending", "sent", "failed", "skipped"];
 
@@ -19,6 +21,7 @@ export async function GET(_req: Request, { params }: { params: { id: string } })
       microsoftAccount: true,
       smtpAccount: true,
       sendingAccounts: { include: { smtpAccount: true }, orderBy: { position: "asc" } },
+      followUpSteps: { orderBy: { stepNumber: "asc" } },
     },
   });
   if (!campaign || !isOwner(session, campaign.userId)) return notFound("Campaign not found");
@@ -91,6 +94,50 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
     await prisma.campaign.update({
       where: { id: campaign.id },
       data: { verificationPolicy: parsed.data.verificationPolicy },
+    });
+  }
+
+  if (parsed.data.trackingEnabled !== undefined) {
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { trackingEnabled: parsed.data.trackingEnabled },
+    });
+  }
+
+  if (parsed.data.linkTrackingEnabled !== undefined) {
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { linkTrackingEnabled: parsed.data.linkTrackingEnabled },
+    });
+  }
+
+  // Follow-up sequence configuration (draft/stopped only, enforced above).
+  // Editing the configuration never rewrites emails already sent: the worker
+  // snapshots a step's content onto the job at send time, so only unsent steps
+  // are affected.
+  if (parsed.data.followUps !== undefined) {
+    const steps = normalizeFollowUpSteps(parsed.data.followUps);
+    const check = validateFollowUpSteps(steps);
+    if (!check.ok) return badRequest(check.errors.join("; "));
+    const stepTemplateIds = Array.from(
+      new Set(steps.map((s) => s.templateId).filter((v): v is string => Boolean(v))),
+    );
+    if (stepTemplateIds.length > 0) {
+      const owned = await prisma.emailTemplate.findMany({
+        where: { id: { in: stepTemplateIds }, userId: session.sub },
+        select: { id: true },
+      });
+      if (owned.length !== stepTemplateIds.length) {
+        return badRequest("One or more follow-up templates were not found");
+      }
+    }
+    await replaceFollowUpSteps(campaign.id, steps);
+  }
+
+  if (parsed.data.followUpEnabled !== undefined) {
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { followUpEnabled: parsed.data.followUpEnabled },
     });
   }
 

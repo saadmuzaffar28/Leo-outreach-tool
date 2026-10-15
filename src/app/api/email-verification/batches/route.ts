@@ -39,6 +39,9 @@ export async function POST(req: Request) {
       filename: parsed.data.filename,
       emails: parsed.data.emails,
       force: parsed.data.force,
+      // Structured CSV columns the upload step captured — stored per job so
+      // the completed batch can create leads with their original attributes.
+      rows: parsed.data.rows,
     });
     return jsonResponse(
       { ok: true, batchId: batch.id, batch, created, invalidFormat, duplicates },

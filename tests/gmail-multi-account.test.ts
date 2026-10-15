@@ -10,6 +10,7 @@ import {
   OAUTH_SCOPES,
   GMAIL_SEND_SCOPE,
   GMAIL_SETTINGS_BASIC_SCOPE,
+  GMAIL_READ_SCOPE,
 } from "@/lib/google";
 import { decrypt } from "@/lib/encryption";
 
@@ -131,14 +132,16 @@ describe("deriveAccountStatus", () => {
   });
 });
 
-describe("scopes stay unchanged", () => {
-  it("requests only the two Gmail scopes plus identity", () => {
+describe("OAuth scopes", () => {
+  it("requests send + settings + read, plus identity", () => {
     expect(OAUTH_SCOPES).toContain(GMAIL_SEND_SCOPE);
     expect(OAUTH_SCOPES).toContain(GMAIL_SETTINGS_BASIC_SCOPE);
     expect(OAUTH_SCOPES).toContain("openid");
     expect(OAUTH_SCOPES).toContain("email");
-    // No broader Gmail scope was introduced for multi-account support.
+    // Reply sync needs gmail.readonly, and nothing broader than that is added.
     const gmailScopes = OAUTH_SCOPES.filter((s) => s.includes("gmail"));
-    expect(gmailScopes.sort()).toEqual([GMAIL_SEND_SCOPE, GMAIL_SETTINGS_BASIC_SCOPE].sort());
+    expect(gmailScopes.sort()).toEqual(
+      [GMAIL_SEND_SCOPE, GMAIL_SETTINGS_BASIC_SCOPE, GMAIL_READ_SCOPE].sort(),
+    );
   });
 });

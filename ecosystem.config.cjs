@@ -118,5 +118,20 @@ module.exports = {
       out_file: path.join(cwd, "logs", "leo-verifier-out.log"),
       error_file: path.join(cwd, "logs", "leo-verifier-error.log"),
     },
+    {
+      name: "leo-outreach-reply",
+      script: path.join(cwd, "dist", "workers", "scripts", "reply-worker.js"),
+      interpreter: NODE_BIN,
+      cwd,
+      env: {
+        NODE_ENV: "production",
+        DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5438/star_billing_outreach?connection_limit=1&sslmode=disable",
+      },
+      autorestart: true,
+      max_restarts: 50,
+      restart_delay: 5000,
+      out_file: path.join(cwd, "logs", "leo-reply-out.log"),
+      error_file: path.join(cwd, "logs", "leo-reply-error.log"),
+    },
   ],
 };

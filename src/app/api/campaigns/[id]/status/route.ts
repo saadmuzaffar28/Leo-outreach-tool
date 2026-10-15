@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { getSession, isOwner } from "@/lib/auth";
 import { campaignActionSchema } from "@/lib/validation";
 import { buildRecipientSeeds, distributeRecipientsAcrossAccounts } from "@/lib/campaigns";
+import { cancelRemainingFollowUps } from "@/lib/followups/service";
 import { groupLeadWhere } from "@/lib/groups";
 import { coercePolicy, decideGate } from "@/lib/verification/gate";
 import { statusesFor } from "@/lib/verification/service";
@@ -10,6 +11,7 @@ import type { VerificationStatus } from "@/lib/verification/types";
 import { validateTemplateContent } from "@/lib/personalization";
 import { snapshotFromTemplate } from "@/lib/templates";
 import { getSendSettings } from "@/lib/settings";
+import { generateTrackingId } from "@/lib/analytics/tracking";
 import { assertSameOrigin, badRequest, forbidden, jsonResponse, notFound } from "@/lib/http";
 
 const VALID_TRANSITIONS: Record<string, string[]> = {
@@ -354,6 +356,8 @@ export async function POST(req: Request, { params }: { params: { id: string } })
           status: s.status,
           lastError: s.lastError,
           smtpAccountId: distribution ? (distribution.accountByRecipient[i] ?? null) : null,
+          trackingId:
+            campaign.trackingEnabled || campaign.linkTrackingEnabled ? generateTrackingId() : null,
         })),
       }),
     ]);
@@ -426,6 +430,14 @@ export async function POST(req: Request, { params }: { params: { id: string } })
               : undefined,
       },
     });
+
+    // Stopping a campaign permanently ends its follow-up sequence: every
+    // still-pending step is cancelled so a later resume/restart cannot send it.
+    // Pausing is NOT a cancellation — pending steps simply defer, because the
+    // follow-up worker only serves campaigns whose status is "active".
+    if (action === "stop") {
+      await cancelRemainingFollowUps({ campaignId: campaign.id, reason: "campaign_cancelled" });
+    }
 
     return jsonResponse({
       ok: true,

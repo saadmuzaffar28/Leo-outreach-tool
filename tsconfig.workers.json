@@ -19,6 +19,7 @@
     "scripts/warmup-worker.ts",
     "scripts/verification-worker.ts",
     "scripts/worker-alias.ts",
+    "scripts/reply-worker.ts",
     "src/lib/**/*.ts"
   ],
   "exclude": ["node_modules", ".next", "dist", "tests"]
