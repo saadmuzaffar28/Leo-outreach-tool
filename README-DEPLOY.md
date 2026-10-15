@@ -1,0 +1,326 @@
+# Deploying Leo Outreach Tool to Vercel
+
+This document covers running the app in the cloud so it is reachable at a URL
+without this PC being on.
+
+Read **"What cannot run on Vercel"** first — it explains the one feature that is
+reduced in the cloud, so nothing comes as a surprise later.
+
+---
+
+## Architecture
+
+The local deployment is a Next.js server plus **five long-lived PM2 processes**.
+Vercel has no long-lived processes, so the split becomes:
+
+| Local (PM2) | Cloud (Vercel) |
+| --- | --- |
+| `leo-outreach` — Next.js on :3010 | **Vercel Functions** (the whole app) |
+| `leo-outreach-worker` — campaign sends | `GET /api/cron/campaigns` on a schedule |
+| `leo-outreach-warmup` — mailbox warm-up | `GET /api/cron/warmup` on a schedule |
+| `leo-outreach-reply` — reply/IMAP polling | `GET /api/cron/replies` on a schedule |
+| `leo-outreach-verify` — verification queue | `GET /api/cron/verification` on a schedule |
+| `leo-verifier` — Go sidecar on :8099 | **not portable** — see below |
+| `LeoPostgres` — Windows service on :5438 | **Neon** (serverless Postgres) |
+
+Each `/api/cron/*` endpoint performs exactly **one tick** of the corresponding
+worker loop, then returns. The endpoints call the same functions the PM2
+workers call, so the business logic is unchanged — only *who triggers it*
+changes, from a `while` loop to an HTTP request.
+
+Every tick is safe to run concurrently or twice: sends are claimed atomically
+(`pending` → `sending` with a lease) before anything goes out.
+
+---
+
+## Read this before you enable the schedule: never run both schedulers
+
+The local PM2 workers and the cloud cron endpoints **both send real mail**, and
+they write to **two independent copies of the database** that cannot see each
+other:
+
+- Local workers send from **local Postgres** (`LeoPostgres` on :5438).
+- Cloud ticks send from **Neon**.
+
+Because the migration copied the *same* warm-up jobs, recipients and counters
+into Neon, turning both on at once makes each copy immediately duplicate the
+other's work. A prospect would get every warm-up message twice, and campaign
+recipients could be mailed twice. That is a deliverability problem, not a
+cosmetic one.
+
+**Rule: exactly one scheduler may be live at any moment.**
+
+| Phase | Local PM2 workers | GitHub Actions schedule |
+| --- | --- | --- |
+| Before cutover | running | not enabled |
+| Switching | **stop them first** | then enable |
+| Cloud-only | stopped or uninstalled | enabled |
+
+Stop the local senders before enabling the schedule:
+
+```bash
+pm2 stop leo-outreach-worker leo-outreach-warmup leo-outreach-reply leo-outreach-verify
+```
+
+`leo-outreach` (the web server on :3010) can keep running if you still want the
+LAN UI; it does not send mail on its own. To go back the other way, disable the
+workflow first, then `pm2 start ecosystem.config.cjs`.
+
+---
+
+## What cannot run on Vercel
+
+### 1. The Go email-verification sidecar
+
+`services/email-verifier` (the AfterShip engine) is a **persistent HTTP service
+on loopback**. A serverless function has no loopback sibling, and Vercel cannot
+host a long-running Go server.
+
+Consequences:
+- Leave `EMAIL_VERIFICATION_ENABLED=false` on Vercel. The engine classifies an
+  unreachable service as *retryable*, so jobs would be retried forever and burn
+  your retry budget for nothing.
+- Verification is unaffected for anything already verified, and the
+  `/api/cron/verification` endpoint still exists if you later move the sidecar
+  to a host with a public URL (set `EMAIL_VERIFICATION_SERVICE_URL` to it).
+- **The app degrades safely**: nothing crashes, the UI simply reports the
+  verification feature as unavailable.
+
+### 2. Send pacing is coarser
+
+Locally, an in-process token bucket (`src/lib/rate-limiter.ts`) spaces sends
+about 45 seconds apart. In serverless, each invocation is a fresh process, so
+that bucket starts empty every time.
+
+This is **not** a correctness problem — the daily cap (`DailySendCounter`) is in
+the database and is unaffected, so a mailbox can never exceed its daily budget.
+What changes is *smoothness*: pacing now follows the scheduler interval. That is
+why the scheduler runs every 5 minutes rather than every minute.
+
+### 3. Tracking-pixel and unsubscribe links must use the real domain
+
+`APP_URL` builds unsubscribe links, the open-tracking pixel, and OAuth
+redirects. Locally this is an **ephemeral Cloudflare Quick Tunnel** whose URL
+changes on every restart. On Vercel it becomes your stable `*.vercel.app` (or
+custom) domain, which is strictly better — but it must be set correctly or
+unsubscribe links will point at a dead host.
+
+---
+
+## Prerequisites
+
+- A Vercel account (Hobby is fine)
+- This repo, **made public** (so the GitHub Actions scheduler is free — see below)
+- Node 20+ and the Vercel CLI
+
+---
+
+## Step 1 — Log in and link the project
+
+`vercel login` is interactive (it opens a browser), so run that one yourself:
+
+```bash
+npx vercel login
+```
+
+Everything after that can run non-interactively. Link this directory to a
+project (this creates it on first run and connects the GitHub repo):
+
+```bash
+npx vercel link --yes --project leo-outreach-tool
+```
+
+This writes `.vercel/project.json` and a local `.env.local` holding a
+`VERCEL_OIDC_TOKEN`. Both are gitignored; do not commit them.
+
+## Step 2 — Provision the database (Neon)
+
+Accept the Marketplace terms once, then provision. Note that `accept-terms` is a
+subcommand of `integration`, not a top-level command:
+
+```bash
+npx vercel integration accept-terms neon --yes
+npx vercel integration add neon
+```
+
+`add` creates the Neon project and injects the connection variables
+(`DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `POSTGRES_*`) into the Vercel project.
+Confirm it landed:
+
+```bash
+npx vercel integration list
+npx vercel env ls
+```
+
+If a long-running `add` is interrupted, check `vercel integration list` before
+re-running: the resource is often created successfully and only the local
+confirmation was lost.
+
+**Which connection string to use.** The injected `DATABASE_URL` is the pooled
+(`-pooler`) host. Keep it for the app: serverless functions open many
+short-lived connections, and the pooler stops them exhausting the database's
+connection limit. Use `DATABASE_URL_UNPOOLED` (the direct host) for migrations
+and the data copy — Prisma's migration engine cannot go through PgBouncer.
+
+Verified: Neon's pooled `DATABASE_URL` (including its `channel_binding=require`
+parameter) works as-is with Prisma 5.22. No connection-string editing needed.
+
+## Step 3 — Create the schema and migrate the data
+
+Migrations are deliberately **not** part of the build command: running them on
+every deploy is unsafe, and Neon's pooler makes `migrate deploy` unreliable.
+
+Run them once from this machine, against Neon's **direct** (non-pooled) URL:
+
+```bash
+# Create all tables in the empty Neon database
+DATABASE_URL="<neon direct url>" npx prisma migrate deploy
+
+# Preview what would be copied from the local database (writes nothing)
+DATABASE_URL_MIGRATE_SOURCE="<local url>" \
+DATABASE_URL_MIGRATE_TARGET="<neon direct url>" \
+  node scripts/migrate-to-neon.cjs
+
+# The real copy
+DATABASE_URL_MIGRATE_SOURCE="<local url>" \
+DATABASE_URL_MIGRATE_TARGET="<neon direct url>" \
+  node scripts/migrate-to-neon.cjs --apply
+```
+
+The script reads the foreign keys from the source catalog and sorts the tables
+topologically, so a parent row is always written before the children that
+reference it — you never hand-maintain an insert order. Rows go in multi-row
+batches (a per-row loop is ~9,900 round trips over a WAN link and is unusably
+slow), and everything is upserted by primary key, so the copy is safe to re-run
+after a partial failure. Your local database is **only read**, never modified.
+
+> **`TOKEN_ENCRYPTION_KEY` must be byte-identical in Vercel to the value in your
+> local `.env`.** Stored SMTP/Google/Microsoft credentials are AES-encrypted with
+> it. A different key means the migrated rows are undecryptable ciphertext and
+> every mailbox must be reconnected by hand.
+
+## Step 4 — Set environment variables
+
+Copy the values from your local `.env` into Vercel. `DATABASE_URL` is already
+supplied by the Neon integration — leave it alone.
+
+| Variable | Value |
+| --- | --- |
+| `APP_URL` | your production URL, e.g. `https://leo-outreach-tool.vercel.app` |
+| `SESSION_SECRET` | same as local |
+| `TOKEN_ENCRYPTION_KEY` | **same as local, exactly** |
+| `ADMIN_EMAIL` / `ADMIN_NAME` / `ADMIN_PASSWORD` | your login |
+| `SENDER_NAME` | your From name |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unchanged |
+| `GOOGLE_REDIRECT_URI` | `https://<your-domain>/api/google/callback` |
+| `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` | unchanged (blank if unused) |
+| `MICROSOFT_TENANT_ID` | unchanged |
+| `MICROSOFT_REDIRECT_URI` | `https://<your-domain>/api/auth/microsoft/callback` |
+| `SEND_INTERVAL_SECONDS`, `POLL_INTERVAL_SECONDS`, `MAX_RETRIES`, `RETRY_BASE_DELAY_SECONDS` | unchanged |
+| `X8_API_KEY` / `X8_SUBACCOUNT_ID` / `X8_WEBHOOK_AUTH` | unchanged (blank if unused) |
+| `CRON_SECRET` | **new** — generate below |
+| `EMAIL_VERIFICATION_ENABLED` | `false` (see "What cannot run") |
+| `REPLY_SYNC_ENABLED` | `true` |
+| `OPEN_TRACKING_ENABLED` | `true` |
+| `LINK_TRACKING_ENABLED` | `false` unless you have turned on click tracking |
+
+Two deliberate omissions:
+
+- **`NODE_ENV`** — Vercel sets this to `production` itself.
+- **`ALLOWED_ORIGINS`** — this exists only to trust extra loopback/LAN origins.
+  Leave it unset in the cloud; `APP_URL` is trusted automatically.
+
+Generate the cron secret:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
+Push each value non-interactively (the dashboard works too):
+
+```bash
+npx vercel env add APP_URL production --value "https://<your-domain>" --force -y
+npx vercel env add CRON_SECRET production --value "<the secret>" --force -y
+```
+
+Empty values are rejected by Vercel (`option requires argument: --value`). That
+is expected for the optional integrations: the app's schema defaults each of
+those to an empty string, so simply leave them off.
+
+## Step 5 — Deploy
+
+```bash
+npx vercel deploy --prod
+```
+
+Note the production URL it prints, and make sure `APP_URL` matches it exactly.
+
+## Step 6 — Schedule the workers
+
+The repository contains `.github/workflows/outreach-cron.yml`. It fires the four
+tick endpoints every 5 minutes.
+
+Add these in **GitHub → Settings → Secrets and variables → Actions**:
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Secret | `CRON_SECRET` | the value from Step 4 |
+| Variable | `APP_URL` | `https://<your-domain>` (no trailing slash) |
+
+Then trigger it once by hand to confirm: **Actions → outreach-cron → Run
+workflow**. All three steps must print `HTTP 200` and a JSON body.
+
+### Why 5 minutes, and why the repo must be public
+
+GitHub bills a runner at a **1-minute minimum per job**, however fast it
+finishes. Every 5 minutes is ~8,640 runner-minutes/month:
+
+- **Public repo** — Actions minutes are free and unlimited. Costs nothing.
+- **Private repo** — free allowance is 2,000 minutes/month, so this schedule
+  overruns within about five days and then bills (~$70/month at list price).
+
+If you ever make the repo private, either slow the schedule to hourly (bursty
+sends), or drive the endpoints from a free external pinger (UptimeRobot,
+cron-job.org) and delete the workflow. The endpoints accept the secret either as
+`Authorization: Bearer <CRON_SECRET>` or as `?token=<CRON_SECRET>` for pingers
+that cannot set headers.
+
+## Step 7 — Update OAuth redirect URIs
+
+OAuth providers validate the redirect URI exactly. Until you update it, "Connect
+Gmail" / "Connect Outlook" will fail in the cloud.
+
+- **Google Cloud Console → APIs & Services → Credentials → your OAuth client →
+  Authorised redirect URIs**: add
+  `https://<your-domain>/api/google/callback`
+- **Microsoft Entra → your app → Authentication → Redirect URIs**: add
+  `https://<your-domain>/api/auth/microsoft/callback`
+
+Keep the old entries if you still want to use the local deployment.
+
+---
+
+## Verifying the deployment
+
+```bash
+# Should be 401 without the secret, 200 with it
+curl -i https://<your-domain>/api/cron/campaigns
+curl -i -H "Authorization: Bearer $CRON_SECRET" https://<your-domain>/api/cron/campaigns
+```
+
+A `401` on the first call is the correct and important result: it proves the
+send pipeline is not open to the public internet.
+
+Then open the app, log in, and check **Warm-up** and **Campaigns** render real
+data from Neon (not empty), which confirms the migration and `DATABASE_URL`.
+
+## Going back to the local deployment
+
+Nothing here changes local behaviour:
+- `ecosystem.config.cjs` and the PM2 workers are untouched.
+- The local database is only read during migration.
+- The cron endpoints are inert locally — nothing calls them.
+
+To return to local, stop the GitHub Actions workflow so it does not keep sending
+from the cloud, otherwise **both** deployments will send mail against two
+different databases.

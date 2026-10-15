@@ -1,0 +1,30 @@
+# Deployment-time exclusions for the Vercel build.
+# Everything here is either local-only infrastructure or not needed to serve
+# the app. node_modules and .next are already excluded by Vercel.
+
+# Local database + PM2 process manager — these run on the Windows host only.
+.pgdata
+logs
+ecosystem.config.cjs
+
+# Prebuilt local artifacts. The Vercel build compiles what it needs from src/.
+dist
+
+# Go email-verification sidecar source. It cannot run in a serverless function
+# (no loopback sibling, no persistent process), so it is never built on Vercel.
+# The app still calls it over EMAIL_VERIFICATION_SERVICE_URL and degrades
+# gracefully when that host is unreachable — see src/lib/verification/engine.ts.
+services
+
+# Local test/scratch output. `tests` itself IS shipped so `npm test` can run,
+# but the captured stdout files are not.
+*.log
+build_out.txt
+output.txt
+test_output.txt
+
+# Secrets. These are supplied to the deployment as environment variables from
+# the Vercel project settings, never as uploaded files.
+.env
+.env.*
+!.env.example

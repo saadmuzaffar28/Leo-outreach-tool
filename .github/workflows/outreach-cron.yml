@@ -1,0 +1,86 @@
+name: outreach-cron
+
+# Drives the four Vercel tick endpoints that replace the PM2 workers.
+#
+# WHY THIS EXISTS
+# ---------------
+# The project is on Vercel Hobby, where Vercel's own Cron Jobs are limited to
+# ONE run per day. The workers here need to tick every minute or so, so Vercel
+# Cron cannot drive them. GitHub Actions fires an authenticated GET at each
+# tick endpoint instead.
+#
+# COST NOTE (read before increasing the schedule)
+# -----------------------------------------------
+# GitHub bills a Linux runner at 1 minute MINIMUM per job, regardless of how
+# long the job actually takes. Our job is a handful of HTTP calls that finishes
+# in seconds, but it still bills as 1 minute.
+#
+#   every 5 min  -> ~8,640 runner-minutes/month
+#   every 1 min  -> ~43,200 runner-minutes/month
+#
+# On a PUBLIC repository, Actions minutes are free and unlimited, so the
+# 5-minute schedule below costs nothing.
+#
+# On a PRIVATE repository, the free allowance is 2,000 minutes/month and the
+# schedule above would exceed it within a day and start billing real money. If
+# this repo is private, either:
+#   a) switch the schedule below to a slower cadence (e.g. "30 2 * * *" once a
+#      day) and accept that sending stalls until it runs, or
+#   b) drive the endpoints from an external scheduler instead (see
+#      README-DEPLOY.md "Scheduling without GitHub Actions") and delete this
+#      workflow, or
+#   c) make the repository public.
+#
+# The tick endpoints are idempotent and lease-protected, so a missed or
+# duplicated run never double-sends.
+
+on:
+  schedule:
+    # UTC. Every 5 minutes.
+    - cron: "*/5 * * * *"
+  # Manual trigger from the Actions tab, for testing a deploy.
+  workflow_dispatch:
+
+concurrency:
+  # Never let two scheduler runs overlap. If one is still in flight (e.g. a
+  # slow IMAP sync), skip rather than stack up.
+  group: outreach-cron
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Campaign worker tick (sends + follow-ups + completion)
+        run: |
+          code=$(curl -sS -o /tmp/out.json -w "%{http_code}" \
+            --max-time 280 \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ vars.APP_URL }}/api/cron/campaigns")
+          echo "campaigns -> HTTP $code"
+          cat /tmp/out.json; echo
+          [ "$code" = "200" ] || exit 1
+
+      - name: Reply sync tick (stops follow-ups on reply/bounce/unsubscribe)
+        run: |
+          code=$(curl -sS -o /tmp/out.json -w "%{http_code}" \
+            --max-time 280 \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ vars.APP_URL }}/api/cron/replies")
+          echo "replies -> HTTP $code"
+          cat /tmp/out.json; echo
+          [ "$code" = "200" ] || exit 1
+
+      - name: Warm-up tick
+        run: |
+          code=$(curl -sS -o /tmp/out.json -w "%{http_code}" \
+            --max-time 280 \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ vars.APP_URL }}/api/cron/warmup")
+          echo "warmup -> HTTP $code"
+          cat /tmp/out.json; echo
+          [ "$code" = "200" ] || exit 1

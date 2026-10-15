@@ -80,3 +80,9 @@ db.log*
 # because *.log does not match .jsonl. Ignoring the whole directory closes
 # that class of leak instead of one filename.
 /logs/
+
+# Vercel CLI local project link. Contains the project/org IDs written by
+# `vercel link`; machine-local, and not something a clone should inherit.
+/.vercel/
+.vercel
+.env*
