@@ -367,6 +367,55 @@ account first.
 Then trigger it once by hand to confirm: **Actions → outreach-cron → Run
 workflow**. All three steps must print `HTTP 200` and a JSON body.
 
+### The ticker must survive a reboot (`scripts/pm2-autostart.cjs`)
+
+`pm2 startup` does **not** work on this host — it exits with `Init system not
+found`, and there is no PM2 service or scheduled task behind it. So a reboot
+leaves the PM2 daemon running with an **empty process list**, and nothing prints
+an error anywhere. The ticker is simply gone.
+
+This is not hypothetical. On **2026-10-20** the machine rebooted at roughly
+18:22 PKT the previous evening and warm-up silently degraded to whatever GitHub's
+throttled cron happened to deliver:
+
+| Day | Sent | Per mailbox (target 15) |
+| --- | --- | --- |
+| Oct 17 | 149 | ~15 ✓ |
+| Oct 18 | 40 | 4 ✗ |
+| Oct 19 | 40 | 4 ✗ |
+| Oct 20, before the fix | 20 | 2 ✗ |
+
+Mailboxes all still reported `enabled/running` with zero failures — the damage is
+invisible from the app, which is what makes it dangerous.
+
+The fix is the scheduled task **`LeoOutreach-PM2-Autostart`**: at logon it runs
+`scripts/pm2-autostart.cjs`, which checks the live process list and calls
+`pm2 resurrect` only when `leo-outreach`, `leo-verifier` or
+`leo-outreach-ticker` is missing.
+
+It is deliberately a guarded script rather than a bare `pm2 resurrect`, because
+at-logon triggers can fire more than once (relogin, fast user switching, a manual
+**Run**) and `resurrect` does not deduplicate — a second run would start a second
+copy of every app and save the duplicates into the next dump.
+
+```powershell
+Get-ScheduledTask -TaskName "LeoOutreach-PM2-Autostart" | Select-Object State
+schtasks /run /tn "LeoOutreach-PM2-Autostart"     # safe to run any time
+Get-Content logs\pm2-autostart.log -Tail 5        # what it decided
+Unregister-ScheduledTask -TaskName "LeoOutreach-PM2-Autostart" -Confirm:$false
+```
+
+Verified by killing the daemon (`pm2 kill`) and running the task — it logged
+`missing from PM2 (...); running resurrect`, then `resurrect complete`. The
+senders stayed stopped: the saved dump has them stopped on purpose, and this
+script never starts them, so reviving the ticker cannot revive a second sender.
+
+**Still not covered:** the task runs *at logon*, so if the PC reboots and nobody
+signs in, nothing starts. Sleep/hibernate during the window is also unsolved —
+Modern Standby pauses the ticker regardless. Either keep the machine awake
+through `09:00–23:00` PKT, or move the schedule to Vercel Pro cron, which
+removes this dependency entirely.
+
 ### Why 5 minutes, and why the repo must be public
 
 GitHub bills a runner at a **1-minute minimum per job**, however fast it
