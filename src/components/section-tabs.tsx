@@ -27,7 +27,7 @@ export function SectionTabs({
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v as string)}`)
     .join("&");
   return (
-    <div className="mb-6 inline-flex gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+    <div className="mb-6 inline-flex gap-1 rounded-xl border border-slate-200/80 bg-white p-1 shadow-card">
       {tabs.map((t, i) => {
         const params = [i === 0 ? "" : `tab=${t.key}`, extra].filter(Boolean).join("&");
         const href = params ? `${baseUrl}?${params}` : baseUrl;

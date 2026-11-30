@@ -3,5 +3,34 @@
 @tailwind utilities;
 
 body {
-  @apply bg-slate-50 text-slate-900 antialiased;
+  @apply bg-canvas text-slate-900 antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+
+@layer base {
+  /* CRM-style data tables: tinted header row, roomy cells, row hover. */
+  table thead {
+    @apply bg-slate-50/80;
+  }
+  table thead th {
+    @apply text-[11px] font-semibold uppercase tracking-wider text-slate-500;
+  }
+  table tbody tr {
+    @apply transition-colors;
+  }
+  table tbody tr:hover {
+    @apply bg-slate-50/70;
+  }
+  ::selection {
+    @apply bg-brand-100 text-brand-900;
+  }
+}
+
+/* Slim dark scrollbars inside the sidebar. */
+.bg-sidebar ::-webkit-scrollbar {
+  width: 6px;
+}
+.bg-sidebar ::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.08);
+  border-radius: 9999px;
 }

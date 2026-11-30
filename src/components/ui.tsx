@@ -3,7 +3,7 @@ import Link from "next/link";
 
 export function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return (
-    <div className={`rounded-xl border border-slate-200 bg-white shadow-sm ${className}`}>
+    <div className={`rounded-xl border border-slate-200/80 bg-white shadow-card ${className}`}>
       {children}
     </div>
   );
@@ -21,7 +21,7 @@ export function CardHeader({
   return (
     <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-6 py-4">
       <div>
-        <h3 className="text-base font-semibold text-slate-900">{title}</h3>
+        <h3 className="text-[15px] font-semibold text-slate-900">{title}</h3>
         {description ? <p className="mt-0.5 text-sm text-slate-500">{description}</p> : null}
       </div>
       {actions}
@@ -39,10 +39,10 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+    <div className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200/70 pb-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">{title}</h1>
-        {description ? <p className="mt-1 text-sm text-slate-500">{description}</p> : null}
+        <h1 className="text-[26px] font-semibold tracking-tight text-slate-900">{title}</h1>
+        {description ? <p className="mt-1.5 text-sm text-slate-500">{description}</p> : null}
       </div>
       {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
     </div>
@@ -52,8 +52,8 @@ export function PageHeader({
 type ButtonVariant = "primary" | "secondary" | "danger" | "ghost";
 
 const buttonStyles: Record<ButtonVariant, string> = {
-  primary: "bg-brand-600 text-white hover:bg-brand-700 focus-visible:outline-brand-600",
-  secondary: "border border-slate-300 bg-white text-slate-700 hover:bg-slate-50",
+  primary: "bg-brand-600 text-white shadow-sm hover:bg-brand-700 focus-visible:outline-brand-600",
+  secondary: "border border-slate-200 bg-white text-slate-700 shadow-sm hover:border-slate-300 hover:bg-slate-50",
   danger: "bg-red-600 text-white hover:bg-red-700",
   ghost: "text-slate-600 hover:bg-slate-100",
 };
@@ -105,7 +105,7 @@ export function Label({
 }
 
 export const inputClass =
-  "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-brand-500 focus:outline-none focus:ring-1 focus:ring-brand-500";
+  "w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm placeholder:text-slate-400 focus:border-brand-400 focus:outline-none focus:ring-4 focus:ring-brand-100";
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={inputClass} />;
@@ -135,8 +135,9 @@ const statusStyles: Record<string, string> = {
 export function StatusBadge({ status }: { status: string }) {
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${statusStyles[status] ?? statusStyles.draft}`}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ring-1 ring-inset ring-black/5 ${statusStyles[status] ?? statusStyles.draft}`}
     >
+      <span className="h-1.5 w-1.5 rounded-full bg-current opacity-70" />
       {status}
     </span>
   );
@@ -152,9 +153,14 @@ export function StatCard({
   accent?: boolean;
 }) {
   return (
-    <Card className={`p-5 ${accent ? "border-brand-500 bg-brand-50" : ""}`}>
-      <p className="text-sm font-medium text-slate-500">{label}</p>
-      <p className="mt-1 text-3xl font-bold text-slate-900">{value}</p>
+    <Card
+      className={`relative overflow-hidden p-5 ${
+        accent ? "border-transparent bg-gradient-to-br from-brand-600 to-violet-600 text-white" : ""
+      }`}
+    >
+      {!accent ? <span className="absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-brand-500/70 to-violet-500/70" /> : null}
+      <p className={`text-xs font-semibold uppercase tracking-wider ${accent ? "text-white/75" : "text-slate-500"}`}>{label}</p>
+      <p className={`mt-2 text-3xl font-semibold tracking-tight ${accent ? "text-white" : "text-slate-900"}`}>{value}</p>
     </Card>
   );
 }
