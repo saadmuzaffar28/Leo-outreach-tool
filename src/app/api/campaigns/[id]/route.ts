@@ -75,10 +75,6 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
   const campaign = await prisma.campaign.findUnique({ where: { id: params.id } });
   if (!campaign || !isOwner(session, campaign.userId)) return notFound("Campaign not found");
 
-  if (campaign.status !== "draft" && campaign.status !== "stopped") {
-    return badRequest("The email template and sending mailboxes can only be changed before a campaign starts");
-  }
-
   let body: unknown;
   try {
     body = await req.json();
@@ -87,6 +83,22 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
   }
   const parsed = campaignUpdateSchema.safeParse(body);
   if (!parsed.success) return badRequest(parsed.error.issues[0]?.message ?? "Invalid update");
+
+  // Template, sending mailboxes and the follow-up sequence are frozen once a
+  // campaign has started. Tracking and the verification gate are read by the
+  // worker on every tick, so they stay editable while a campaign runs. The
+  // check runs before any write so a mixed request is rejected as a whole.
+  const editableWhileRunning = campaign.status === "draft" || campaign.status === "stopped";
+  const touchesLockedFields =
+    parsed.data.templateId !== undefined ||
+    parsed.data.smtpAccountIds !== undefined ||
+    parsed.data.followUps !== undefined ||
+    parsed.data.followUpEnabled !== undefined;
+  if (!editableWhileRunning && touchesLockedFields) {
+    return badRequest(
+      "The email template, sending mailboxes and follow-ups can only be changed before a campaign starts",
+    );
+  }
 
   // Verification gate change — allowed whenever (the worker reads the policy
   // per tick, so tightening/loosening applies to the next send loop).

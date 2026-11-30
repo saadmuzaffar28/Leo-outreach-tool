@@ -856,6 +856,30 @@ describe("campaign create/edit API", () => {
     expect(joins.map((j) => j.smtpAccountId)).toEqual([a.id]);
   });
 
+  it("PATCH on an active campaign still updates tracking", async () => {
+    await resetCampaigns();
+    const { a, b } = await mailboxes();
+    const template = await createTemplate(prisma, userId);
+    const campaign = await createCampaign(prisma, userId, {
+      status: "draft",
+      templateId: template.id,
+      smtpAccountId: a.id,
+      sendingAccounts: [{ smtpAccountId: a.id, position: 0 }],
+    });
+    await prisma.campaign.update({ where: { id: campaign.id }, data: { trackingEnabled: false } });
+    await createLead(prisma, userId, { email: "tracking-target@example.com" });
+    await start(campaign.id);
+
+    const res = await apiPatch(campaign.id, { trackingEnabled: true });
+    expect(res.status).toBe(200);
+    expect((await prisma.campaign.findUnique({ where: { id: campaign.id } }))!.trackingEnabled).toBe(true);
+
+    // A request that mixes a locked field with tracking is rejected as a whole.
+    const mixed = await apiPatch(campaign.id, { trackingEnabled: false, smtpAccountIds: [a.id, b.id] });
+    expect(mixed.status).toBe(400);
+    expect((await prisma.campaign.findUnique({ where: { id: campaign.id } }))!.trackingEnabled).toBe(true);
+  });
+
   it("PATCH rejects an empty mailbox selection", async () => {
     await resetCampaigns();
     const { a } = await mailboxes();
