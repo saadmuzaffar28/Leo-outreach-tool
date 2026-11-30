@@ -150,13 +150,6 @@ function campaignAccountWhere(provider: SendProvider, accountId: string) {
       : { googleAccountId: accountId };
 }
 
-async function pauseCampaignsOnAccount(provider: SendProvider, accountId: string, reason: string): Promise<void> {
-  await prisma.campaign.updateMany({
-    where: { ...campaignAccountWhere(provider, accountId), status: "active" },
-    data: { status: "paused", pausedAt: new Date(), pausedReason: reason },
-  });
-}
-
 interface SendAccount {
   id: string;
   quotaPausedUntil: Date | null;
@@ -200,8 +193,6 @@ export async function processDueRecipients(): Promise<number> {
   // Stored verification results for the gate — one lookup per address per tick.
   const verificationCache = new Map<string, Promise<VerificationStatus | null>>();
   const runningSent = new Map<string, number>();
-  const runningLimits = new Map<string, number>();
-  const runningProviders = new Map<string, SendProvider>();
 
   async function settingsFor(userId: string): Promise<SendSettingsData> {
     let s = settingsCache.get(userId);
@@ -303,17 +294,13 @@ export async function processDueRecipients(): Promise<number> {
       continue;
     }
 
-    // Daily application limit, enforced against the persistent counter.
+    // Daily application limit, enforced against the persistent counter. A
+    // mailbox that has spent its budget is skipped until the counter resets
+    // with the date; the campaign stays active, so its other mailboxes keep
+    // sending today and this one picks up again tomorrow without a manual
+    // resume (same behaviour as the follow-up worker).
     const sentToday = await todaySentFor(provider, account.id, rec.campaign.userId);
-    const dailyLimit = settings.dailySendLimit;
-    runningLimits.set(account.id, dailyLimit);
-    runningProviders.set(account.id, provider);
-    if (sentToday >= dailyLimit) {
-      await pauseCampaignsOnAccount(
-        provider,
-        account.id,
-        `Daily application send limit reached (${sentToday}/${dailyLimit}). Resume after the daily window resets.`,
-      );
+    if (sentToday >= settings.dailySendLimit) {
       continue;
     }
 
@@ -617,19 +604,6 @@ export async function processDueRecipients(): Promise<number> {
     } catch (err) {
       await handleError(provider, rec.campaign.id, rec.id, account.id, rec.campaign.userId, err, attemptsUsed, settings);
       processed++;
-    }
-  }
-
-  // Budget overflow cleanup — if any account crossed/equaled its limit this
-  // tick, pause its active campaigns so remaining sends stop.
-  for (const [accountId, limit] of Array.from(runningLimits.entries())) {
-    const sent = runningSent.get(accountId) ?? 0;
-    if (sent >= limit) {
-      await pauseCampaignsOnAccount(
-        runningProviders.get(accountId) ?? "google",
-        accountId,
-        `Daily application send limit reached (${sent}/${limit}). Resume after the daily window resets.`,
-      );
     }
   }
 
