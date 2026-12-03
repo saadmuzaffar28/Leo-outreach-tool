@@ -5,7 +5,7 @@ export function BrandMark({ className = "h-9 w-9" }: { className?: string }) {
       aria-hidden="true"
       className={`inline-flex items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-brand-700 font-bold text-white shadow-sm ${className}`}
     >
-      <span className="text-[1.05em] leading-none">L</span>
+      <span className="text-[1.15rem] leading-none">L</span>
     </span>
   );
 }
