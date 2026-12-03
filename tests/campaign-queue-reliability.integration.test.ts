@@ -118,6 +118,31 @@ async function freshCampaign(opts: { status?: string } = {}) {
 // 1. Selection order must be deterministic
 // ===========================================================================
 
+describe("processDueRecipients — campaign priority", () => {
+  it("sends a higher-priority campaign's newer recipients before older normal ones", async () => {
+    await resetCampaigns();
+    const normal = await freshCampaign({ status: "active" });
+    const urgent = await freshCampaign({ status: "active" });
+    await prisma.campaign.update({ where: { id: urgent.campaign.id }, data: { priority: 10 } });
+
+    await createRecipients(
+      prisma,
+      normal.campaign.id,
+      Array.from({ length: 12 }, (_, i) => ({ email: `old-${i}@example.com`, createdAt: new Date("2026-01-01T00:00:00Z") })),
+    );
+    await createRecipients(
+      prisma,
+      urgent.campaign.id,
+      Array.from({ length: 3 }, (_, i) => ({ email: `new-${i}@example.com`, createdAt: new Date("2026-06-01T00:00:00Z") })),
+    );
+
+    await worker.processDueRecipients();
+
+    const urgentSent = await prisma.campaignRecipient.count({ where: { campaignId: urgent.campaign.id, status: "sent" } });
+    expect(urgentSent).toBe(3);
+  });
+});
+
 describe("processDueRecipients — selection order", () => {
   /**
    * Every recipient seeded by one `start` shares a createdAt to the

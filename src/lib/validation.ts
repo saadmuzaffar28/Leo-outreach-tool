@@ -144,6 +144,7 @@ export const campaignUpdateSchema = z
       .optional(),
     trackingEnabled: z.boolean().optional(),
     linkTrackingEnabled: z.boolean().optional(),
+    priority: z.number().int().min(0).max(100).optional(),
     followUpEnabled: z.boolean().optional(),
     followUps: z
       .array(
@@ -158,6 +159,7 @@ export const campaignUpdateSchema = z
   .refine(
     (v) =>
       v.templateId !== undefined ||
+      v.priority !== undefined ||
       v.smtpAccountIds !== undefined ||
       v.verificationPolicy !== undefined ||
       v.trackingEnabled !== undefined ||

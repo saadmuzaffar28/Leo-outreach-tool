@@ -70,6 +70,12 @@ export function decideGate(
     return { block: false, reason: null, status };
   }
   if (status === null) {
+    // The strict policy means "only verified-deliverable addresses": an
+    // address never verified is not known to be deliverable, so it is skipped.
+    // BLOCK_INVALID still lets unverified addresses through.
+    if (policy === "BLOCK_INVALID_AND_RISKY") {
+      return { block: true, reason: `${VERIFICATION_BLOCKED_PREFIX}: status=UNVERIFIED`, status: null };
+    }
     return { block: false, reason: null, status: null };
   }
   if (blockedStatuses(policy).has(status)) {
@@ -93,7 +99,7 @@ export function policyDescription(policy: VerificationPolicy): string {
     case "BLOCK_INVALID":
       return "Skips recipients whose address is verified INVALID.";
     case "BLOCK_INVALID_AND_RISKY":
-      return "Skips recipients verified INVALID, RISKY, UNKNOWN, or CATCH-ALL (only verified deliverable addresses are sent to).";
+      return "Sends only to addresses verified VALID. Skips INVALID, RISKY, UNKNOWN, CATCH-ALL and never-verified addresses.";
     case "OFF":
     default:
       return "No verification check before sending (default).";

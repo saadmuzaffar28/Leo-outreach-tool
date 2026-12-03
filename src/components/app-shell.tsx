@@ -14,6 +14,13 @@ const NAV: NavSection[] = [
     items: [{ href: "/dashboard", label: "Dashboard", icon: "dashboard" }],
   },
   {
+    title: "Mail",
+    items: [
+      { href: "/inbox", label: "Inbox", icon: "inbox" },
+      { href: "/sent", label: "Sent", icon: "sent" },
+    ],
+  },
+  {
     title: "Contacts",
     items: [
       { href: "/leads", label: "Leads", icon: "leads" },
@@ -63,7 +70,27 @@ export function AppShell({ email, children }: { email?: string | null; children:
   const [menuOpen, setMenuOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [signingOut, setSigningOut] = useState(false);
+  const [unread, setUnread] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  // Unread lead replies across all mailboxes, for the Inbox badge.
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await fetch("/api/inbox/count", { cache: "no-store" });
+        if (res.ok && alive) setUnread(((await res.json()) as { unread: number }).unread);
+      } catch {
+        /* offline: keep the last count */
+      }
+    };
+    poll();
+    const t = setInterval(poll, 120_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [pathname]);
 
   useEffect(() => {
     try {
@@ -192,6 +219,15 @@ export function AppShell({ email, children }: { email?: string | null; children:
                           className={`h-[18px] w-[18px] shrink-0 ${active ? "text-brand-300" : "text-slate-500 group-hover:text-slate-300"}`}
                         />
                         {!slim ? item.label : null}
+                        {item.href === "/inbox" && unread > 0 ? (
+                          <span
+                            className={`rounded-full bg-brand-500 text-[11px] font-semibold leading-none text-white ${
+                              slim ? "absolute right-2 top-1.5 px-1.5 py-0.5" : "ml-auto px-2 py-1"
+                            }`}
+                          >
+                            {unread > 99 ? "99+" : unread}
+                          </span>
+                        ) : null}
                       </Link>
                     </li>
                   );

@@ -153,6 +153,51 @@ export async function attributeReply(
   return null;
 }
 
+/** Every `<…>` Message-ID in an In-Reply-To / References header. */
+function messageIdsIn(value: string | null | undefined): string[] {
+  if (!value) return [];
+  return Array.from(value.matchAll(/<[^<>\s]+>/g), (m) => m[0]);
+}
+
+/**
+ * Attribution for sends that carry no tracking token: the reply's
+ * In-Reply-To/References names the Message-ID we stored for a send, or else
+ * the sender is a lead this user already emailed (latest send wins).
+ */
+export async function attributeByMessageIdOrSender(
+  userId: string,
+  headers: InboundReplyHeaders,
+  sender: string,
+): Promise<{ campaignId: string; recipientId: string } | null> {
+  const ids = [...messageIdsIn(headers.inReplyTo), ...messageIdsIn(headers.references)];
+  if (ids.length > 0) {
+    const bare = ids.map((id) => id.slice(1, -1));
+    const byId = await prisma.campaignRecipient.findFirst({
+      where: {
+        campaign: { userId },
+        OR: [
+          { googleMessageId: { in: [...ids, ...bare] } },
+          { trackingMessageId: { in: [...ids, ...bare] } },
+        ],
+      },
+      select: { id: true, campaignId: true },
+    });
+    if (byId) return { campaignId: byId.campaignId, recipientId: byId.id };
+  }
+  if (!sender) return null;
+  const bySender = await prisma.campaignRecipient.findFirst({
+    where: {
+      campaign: { userId },
+      recipient: { equals: sender, mode: "insensitive" },
+      sentAt: { not: null },
+      isTest: false,
+    },
+    orderBy: { sentAt: "desc" },
+    select: { id: true, campaignId: true },
+  });
+  return bySender ? { campaignId: bySender.campaignId, recipientId: bySender.id } : null;
+}
+
 export interface RecordReplyInput {
   userId: string;
   provider: ReplyProvider;
@@ -164,6 +209,8 @@ export interface RecordReplyInput {
   unmatchedReason?: UnmatchedReason | null;
   /** Follow-up step (1..5) this reply answered; null = the initial email. */
   followUpStep?: number | null;
+  /** Unified inbox fields (body, display name, receiving mailbox). */
+  inbox?: { fromName: string | null; toEmail: string; bodyText: string; snippet: string | null };
 }
 
 /**
@@ -214,6 +261,7 @@ export async function recordReply(
       matched: Boolean(input.attribution),
       unmatchedReason: input.attribution ? null : (input.unmatchedReason ?? "token_not_found"),
       followUpStep: input.followUpStep ?? null,
+      ...(input.inbox ?? {}),
     },
   });
   return "created";

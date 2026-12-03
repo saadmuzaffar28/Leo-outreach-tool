@@ -102,7 +102,7 @@ export async function getCampaignAnalytics(
       // Unmatched replies are campaign-independent (no attribution possible),
       // so they are counted per user as an inbox-wide "for review" bucket.
       prisma.emailReplyEvent.count({
-        where: { userId, matched: false, ...(since ? { createdAt: { gte: since } } : {}) },
+        where: { userId, matched: false, kind: "reply", ...(since ? { createdAt: { gte: since } } : {}) },
       }),
       prisma.bounceEvent.groupBy({
         by: ["kind"],

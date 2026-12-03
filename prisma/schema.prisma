@@ -255,6 +255,9 @@ model Campaign {
   /// Default OFF: campaigns created before this field existed keep their
   /// exact previous behaviour (no verification check at send time).
   verificationPolicy String              @default("OFF")
+  /// Send priority: the worker takes due recipients from higher-priority
+  /// campaigns first (oldest first within a priority). 0 = normal.
+  priority           Int                 @default(0)
   /// Per-campaign opt-in for open/reply tracking. When FALSE the send path
   /// adds NO tracking pixel and NO custom Message-ID header, so the outbound
   /// message is built exactly as it was before tracking existed. Default TRUE
@@ -885,14 +888,49 @@ model EmailReplyEvent {
   /// Follow-up sequence step (1..5) the attributed reply answered; NULL =
   /// initial email or unattributed.
   followUpStep      Int?
+  /// Unified inbox fields: sender display name, the mailbox address it was
+  /// delivered to, and the plain-text body (capped). Rows recorded before the
+  /// inbox existed have no body.
+  fromName          String?
+  toEmail           String?
+  snippet           String?
+  bodyText          String?
+  isRead            Boolean   @default(false)
+  archivedAt        DateTime?
+  /// reply | auto_reply | bounce | other. Only "reply" rows are ever
+  /// matched=true, so campaign stats and follow-up stops count real replies.
+  kind              String    @default("reply")
+  /// inbox | spam: the IMAP folder the message was found in.
+  folder            String    @default("inbox")
   createdAt         DateTime  @default(now())
+  sentReplies       InboxSentReply[]
 
   @@unique([provider, providerAccountId, externalId])
+  @@index([userId, archivedAt, receivedAt])
   @@index([campaignId, receivedAt])
   @@index([recipientId])
   @@index([userId, createdAt])
   @@index([providerAccountId, receivedAt])
   @@index([createdAt])
+}
+
+/// A reply the user sent from the unified inbox, through the mailbox the
+/// lead's message arrived in, threaded with In-Reply-To/References.
+model InboxSentReply {
+  id            String          @id @default(cuid())
+  userId        String
+  replyEventId  String
+  smtpAccountId String?
+  fromEmail     String
+  toEmail       String
+  subject       String
+  bodyText      String
+  messageId     String?
+  sentAt        DateTime        @default(now())
+  replyEvent    EmailReplyEvent @relation(fields: [replyEventId], references: [id], onDelete: Cascade)
+
+  @@index([userId, sentAt])
+  @@index([replyEventId])
 }
 
 /// A confirmed delivery failure backed by sender-server evidence.

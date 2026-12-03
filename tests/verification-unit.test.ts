@@ -157,9 +157,9 @@ describe("campaign gate policy matrix", () => {
     }
   });
 
-  it("never blocks an address with no stored result", () => {
+  it("blocks a never-verified address only under the strict policy", () => {
     expect(decideGate("BLOCK_INVALID", null).block).toBe(false);
-    expect(decideGate("BLOCK_INVALID_AND_RISKY", null).block).toBe(false);
+    expect(decideGate("BLOCK_INVALID_AND_RISKY", null).block).toBe(true);
     expect(decideGate("BLOCK_INVALID_AND_RISKY", null).status).toBeNull();
   });
 

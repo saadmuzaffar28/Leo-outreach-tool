@@ -42,6 +42,7 @@ import { decryptAccount, getAuthorizedOAuthClient, GMAIL_READ_SCOPE, type Decryp
 import { imapConfigFor } from "@/lib/warmup/imap";
 import {
   attributeReply,
+  attributeByMessageIdOrSender,
   recordReply,
   classifyInbound,
   latestSentFollowUpStep,
@@ -54,7 +55,8 @@ import { extractFollowUpStep, referencesTrackingToken } from "@/lib/analytics/tr
 /**
  * Headers needed to (a) attribute a reply to our Message-ID token and (b)
  * exclude automatic replies and bounce/Delivery Status Notifications. These are
- * the ONLY headers read; message bodies are never fetched or stored.
+ * the headers read for every message. The full message is downloaded only for
+ * mail recorded as a reply, so the unified inbox can show its body.
  */
 const INBOUND_HEADER_NAMES = [
   "In-Reply-To",
@@ -75,7 +77,7 @@ const MAX_GMAIL_PER_PASS = 100;
 const MAX_IMAP_PER_PASS = 200;
 
 export type MailboxSyncResult =
-  | { ok: true; scanned: number; nextCursor: string | null; lastUid: number | null }
+  | { ok: true; scanned: number; nextCursor: string | null; lastUid: number | null; more?: boolean }
   | { ok: false; error: string; unavailable: boolean };
 
 export interface SyncCheckpointState {
@@ -174,11 +176,23 @@ export async function ingestInboundMessage(opts: {
   externalId: string;
   mailboxSelfEmail: string;
   headers: InboundReplyHeaders;
+  /** Every connected mailbox address; mail between them is warm-up traffic. */
+  ownMailboxes?: Set<string>;
+  /** Fetches the body for the unified inbox; only called for recorded mail. */
+  loadBody?: () => Promise<InboxBody | null>;
+  /** IMAP folder the message came from (unified inbox). */
+  folder?: "inbox" | "spam";
 }): Promise<"recorded" | "skipped"> {
   const sender = normalizeEmail(opts.headers.sender);
   if (!sender) return "skipped";
   // Delivery notifications / self-sent copies are not campaign replies.
   if (sender === normalizeEmail(opts.mailboxSelfEmail)) return "skipped";
+  // Mail from another of our own mailboxes is warm-up, never a lead reply.
+  if (opts.ownMailboxes?.has(sender)) return "skipped";
+
+  // Inbox mode (a body loader is present): attribute by Message-ID or sender
+  // as well as by tracking token, so replies to untracked sends still land.
+  if (opts.loadBody) return ingestForInbox(opts as Required<typeof opts>, sender);
 
   // Automatic replies and bounce/DSN messages are NEVER genuine replies, even
   // when they carry our Message-ID token. Excluded before any attribution.
@@ -235,6 +249,183 @@ export async function ingestInboundMessage(opts: {
   return "skipped"; // unrelated mail — never recorded
 }
 
+export interface InboxBody {
+  fromName: string | null;
+  text: string;
+}
+
+const BODY_MAX_CHARS = 50_000;
+
+/** What a message is, for the unified inbox. */
+export type InboxKind = "reply" | "auto_reply" | "bounce" | "other";
+
+/**
+ * The inbox variant of ingestion. EVERY message is kept (except warm-up mail
+ * between our own mailboxes and the mailbox's own copies), with a kind:
+ *   reply      a person answering, or writing in reply-shape / from a lead;
+ *   auto_reply out-of-office and other automatic answers;
+ *   bounce     delivery failure notices;
+ *   other      everything else (new mail from anyone).
+ * Attribution to a campaign send tries our tracking token, then the stored
+ * Message-ID, then the sender being a lead we emailed. ONLY kind "reply" rows
+ * are matched=true, so campaign reply stats and follow-up stops are unchanged
+ * by auto-replies, bounces and other mail. A row recorded before the inbox
+ * existed gets its body and attribution filled in on a rescan.
+ */
+async function ingestForInbox(
+  opts: {
+    userId: string;
+    provider: ReplyProvider;
+    providerAccountId: string;
+    externalId: string;
+    mailboxSelfEmail: string;
+    headers: InboundReplyHeaders;
+    loadBody: () => Promise<InboxBody | null>;
+    folder?: "inbox" | "spam";
+  },
+  sender: string,
+): Promise<"recorded" | "skipped"> {
+  const hasOurToken =
+    referencesTrackingToken(opts.headers.inReplyTo) ||
+    referencesTrackingToken(opts.headers.references);
+  // Warm-up threads reference a `<warmup-…>` Message-ID: internal traffic.
+  if (!hasOurToken && (referencesWarmupMessage(opts.headers.inReplyTo) || referencesWarmupMessage(opts.headers.references))) {
+    return "skipped";
+  }
+
+  const attribution =
+    (hasOurToken ? await attributeReply(opts.userId, opts.headers) : null) ??
+    (await attributeByMessageIdOrSender(opts.userId, opts.headers, sender));
+
+  const classified = classifyInbound(opts.headers);
+  // Bounce notices and DMARC aggregate reports are noise in the inbox.
+  if (classified === "bounce" || isDmarcReport(sender, opts.headers.subject)) return "skipped";
+  const kind: InboxKind =
+    classified !== "reply"
+      ? classified
+      : attribution || hasOurToken || looksLikeReply(opts.headers)
+        ? "reply"
+        : "other";
+  const isReply = kind === "reply";
+  const folder = opts.folder ?? "inbox";
+
+  const existing = await prisma.emailReplyEvent.findUnique({
+    where: {
+      provider_providerAccountId_externalId: {
+        provider: opts.provider,
+        providerAccountId: opts.providerAccountId,
+        externalId: opts.externalId,
+      },
+    },
+    select: { id: true, bodyText: true, matched: true, recipientId: true },
+  });
+  const attributionIsNew = Boolean(attribution) && !existing?.recipientId;
+  if (existing && existing.bodyText !== null && !attributionIsNew) return "recorded";
+
+  let body: InboxBody | null = null;
+  try {
+    body = await opts.loadBody();
+  } catch (err) {
+    console.error("[reply-worker] body fetch failed", err instanceof Error ? err.message : "unknown");
+  }
+  const inbox = {
+    fromName: body?.fromName?.slice(0, 200) || null,
+    toEmail: opts.mailboxSelfEmail,
+    bodyText: body ? body.text.slice(0, BODY_MAX_CHARS) : "",
+    snippet: body ? replySnippet(body.text) : null,
+    kind,
+    folder,
+  };
+
+  const followUpStep =
+    attribution && isReply
+      ? (extractFollowUpStep(opts.headers.inReplyTo) ??
+        extractFollowUpStep(opts.headers.references) ??
+        (await latestSentFollowUpStep(attribution.recipientId)))
+      : null;
+  const link = attribution
+    ? {
+        campaignId: attribution.campaignId,
+        recipientId: attribution.recipientId,
+        matched: isReply,
+        unmatchedReason: isReply ? null : "no_reference",
+        followUpStep,
+      }
+    : {};
+
+  if (existing) {
+    await prisma.emailReplyEvent.update({
+      where: { id: existing.id },
+      data: { ...inbox, ...(attributionIsNew ? link : {}) },
+    });
+    return "recorded";
+  }
+
+  try {
+    await prisma.emailReplyEvent.create({
+      data: {
+        userId: opts.userId,
+        provider: opts.provider,
+        providerAccountId: opts.providerAccountId,
+        externalId: opts.externalId,
+        messageHeaderId: opts.headers.messageHeaderId?.trim() || null,
+        inReplyTo: opts.headers.inReplyTo?.trim() || null,
+        references: opts.headers.references?.trim() || null,
+        sender: opts.headers.sender?.trim() || sender,
+        subject: opts.headers.subject?.trim() ? opts.headers.subject.trim().slice(0, 200) : null,
+        receivedAt: opts.headers.receivedAt ?? new Date(),
+        matched: false,
+        unmatchedReason: hasOurToken ? "token_not_found" : "no_reference",
+        ...inbox,
+        ...link,
+      },
+    });
+  } catch (err) {
+    // A concurrent sync (cron + "Refresh" button) inserted the same message.
+    if ((err as { code?: string })?.code !== "P2002") throw err;
+  }
+  return "recorded";
+}
+
+/** DMARC aggregate/forensic reports (Google, Yahoo, Microsoft, GoDaddy …). */
+export function isDmarcReport(sender: string, subject: string | null | undefined): boolean {
+  if (/dmarc/i.test(sender)) return true;
+  return /^(\[preview\]\s*)?report\s+domain:/i.test((subject ?? "").trim());
+}
+
+/** First lines of the reply itself, without the quoted history. */
+export function replySnippet(text: string): string {
+  return stripQuotedReply(text).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/** Cut the quoted original ("On … wrote:", "-----Original Message-----", "> …"). */
+export function stripQuotedReply(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const t = line.trim();
+    if (/^-{2,}\s*original message\s*-{2,}$/i.test(t)) break;
+    if (/^_{8,}$/.test(t)) break;
+    if (/^on\b.{0,200}\bwrote:\s*$/i.test(t)) break;
+    // "On Mon, ... <x@y.com>" wraps onto the next line before "wrote:".
+    if (/^on\b/i.test(t) && /^.{0,120}wrote:\s*$/i.test((lines[i + 1] ?? "").trim())) break;
+    if (/^from:\s.+/i.test(t) && /^(sent|date):\s/i.test((lines[i + 1] ?? "").trim())) break;
+    if (t.startsWith(">")) break;
+    out.push(line);
+  }
+  const trimmed = out.join("\n").trim();
+  return trimmed || text.trim();
+}
+
+/** Turn a raw RFC 822 message into inbox text with mailparser. */
+export async function parseInboxBody(source: Buffer | string): Promise<InboxBody> {
+  const { simpleParser } = await import("mailparser");
+  const parsed = await simpleParser(source, { skipImageLinks: true, skipTextLinks: true });
+  const text = (parsed.text ?? "").trim();
+  return { fromName: parsed.from?.value?.[0]?.name?.trim() || null, text };
+}
+
 // ---------------------------------------------------------------------------
 // Gmail path
 // ---------------------------------------------------------------------------
@@ -242,6 +433,7 @@ export async function ingestInboundMessage(opts: {
 export async function syncGmailAccount(
   account: DecryptedAccount & { scopes: string[] },
   checkpoint: SyncCheckpointState,
+  ownMailboxes?: Set<string>,
 ): Promise<MailboxSyncResult> {
   if (!account.scopes?.includes(GMAIL_READ_SCOPE)) {
     return { ok: false, error: "Gmail read scope not granted — reconnect this account", unavailable: true };
@@ -292,6 +484,12 @@ export async function syncGmailAccount(
       externalId: msg.id,
       mailboxSelfEmail: account.googleEmail,
       headers: inbound,
+      ownMailboxes,
+      loadBody: async () => {
+        const raw = await gmail.users.messages.get({ userId: "me", id: msg.id!, format: "raw" });
+        if (!raw.data.raw) return null;
+        return parseInboxBody(Buffer.from(raw.data.raw, "base64url"));
+      },
     });
     scanned++;
   }
@@ -314,42 +512,91 @@ interface ImapItem {
   headers: InboundReplyHeaders;
 }
 
+type ImapAccountRow = {
+  id: string;
+  email: string;
+  userId: string;
+  host?: string;
+  imapHost: string | null;
+  imapPort: number;
+  imapSecurity: string;
+  imapUsernameEncrypted: string | null;
+  imapPasswordEncrypted: string | null;
+  usernameEncrypted: string;
+  passwordEncrypted: string;
+};
+
+/**
+ * IMAP settings for reading a mailbox's inbox. A mailbox with no IMAP saved
+ * but sending through Gmail or Microsoft 365 SMTP uses that provider's IMAP
+ * server with the same login (a Gmail app password works for both).
+ */
+export function inboxImapConfig(account: ImapAccountRow) {
+  const saved = imapConfigFor(account);
+  if (saved) return saved;
+  const smtpHost = (account.host ?? "").trim().toLowerCase();
+  const host =
+    smtpHost === "smtp.gmail.com" || smtpHost === "smtp.googlemail.com"
+      ? "imap.gmail.com"
+      : smtpHost === "smtp.office365.com" || smtpHost === "smtp-mail.outlook.com"
+        ? "outlook.office365.com"
+        : null;
+  if (!host) return null;
+  return imapConfigFor({ ...account, imapHost: host, imapPort: 993, imapSecurity: "ssl" });
+}
+
 export async function syncImapAccount(
-  account: {
-    id: string;
-    email: string;
-    userId: string;
-    imapHost: string | null;
-    imapPort: number;
-    imapSecurity: string;
-    imapUsernameEncrypted: string | null;
-    imapPasswordEncrypted: string | null;
-    usernameEncrypted: string;
-    passwordEncrypted: string;
-  },
+  account: ImapAccountRow,
   checkpoint: SyncCheckpointState,
+  ownMailboxes?: Set<string>,
+  folder: "inbox" | "spam" = "inbox",
 ): Promise<MailboxSyncResult> {
-  const config = imapConfigFor(account);
+  const config = inboxImapConfig(account);
   if (!config) {
     return { ok: false, error: "No IMAP configuration for this mailbox", unavailable: true };
   }
 
-  const client = new ImapFlow({
-    host: config.host,
-    port: config.port,
-    secure: config.security === "ssl",
-    requireTLS: config.security === "starttls",
-    tls: config.security === "none" ? { rejectUnauthorized: false } : { rejectUnauthorized: true },
-    logger: false,
-    socketTimeout: 60_000,
-    connectionTimeout: 30_000,
-    greetingTimeout: 30_000,
-    auth: { user: config.username, pass: config.password },
-  } as ConstructorParameters<typeof ImapFlow>[0]);
+  const build = (cfg: NonNullable<typeof config>) =>
+    new ImapFlow({
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.security === "ssl",
+      requireTLS: cfg.security === "starttls",
+      tls: cfg.security === "none" ? { rejectUnauthorized: false } : { rejectUnauthorized: true },
+      logger: false,
+      socketTimeout: 60_000,
+      connectionTimeout: 30_000,
+      greetingTimeout: 30_000,
+      auth: { user: cfg.username, pass: cfg.password },
+    } as ConstructorParameters<typeof ImapFlow>[0]);
 
+  let client = build(config);
   try {
     await client.connect();
-    const mailbox = await client.mailboxOpen("INBOX");
+  } catch (err) {
+    // Saved IMAP settings went stale (e.g. an old warm-up app password) while
+    // the SMTP login still works: retry with the provider's IMAP server and
+    // the SMTP login, which Gmail / Microsoft 365 accept for both.
+    const fallback = account.imapHost?.trim()
+      ? inboxImapConfig({ ...account, imapHost: null, imapUsernameEncrypted: null, imapPasswordEncrypted: null })
+      : null;
+    if (!fallback) throw err;
+    await client.close?.();
+    client = build(fallback);
+    await client.connect();
+  }
+
+  try {
+    let path = "INBOX";
+    if (folder === "spam") {
+      // Gmail: "[Gmail]/Spam"; others: "Junk". Found by its special-use flag.
+      const boxes = await client.list();
+      const junk = boxes.find((b) => b.specialUse === "\\Junk") ??
+        boxes.find((b) => /^(\[gmail\]\/)?(spam|junk( e-?mail)?)$/i.test(b.path));
+      if (!junk) return { ok: true, scanned: 0, nextCursor: null, lastUid: checkpoint.lastUid ?? null };
+      path = junk.path;
+    }
+    const mailbox = await client.mailboxOpen(path);
 
     const sinceMs = checkpoint.lastSyncedAt
       ? checkpoint.lastSyncedAt.getTime() - 86_400_000 // overlap a day; dedupe prevents double-count
@@ -357,7 +604,10 @@ export async function syncImapAccount(
     const since = new Date(sinceMs);
 
     let uids = await client.search({ since }) as number[];
-    uids = uids.filter((u) => u > (checkpoint.lastUid ?? 0));
+    uids = uids.filter((u) => u > (checkpoint.lastUid ?? 0)).sort((a, b) => a - b);
+    // More than one pass of mail: keep the window start so the next pass
+    // resumes from lastUid instead of skipping what this pass left.
+    const more = uids.length > MAX_IMAP_PER_PASS;
     uids = uids.slice(0, MAX_IMAP_PER_PASS);
 
     const items: ImapItem[] = [];
@@ -401,14 +651,28 @@ export async function syncImapAccount(
         userId: account.userId,
         provider: "imap",
         providerAccountId: account.id,
-        externalId: item.headers.messageHeaderId?.trim() || `imap:${account.id}:${item.uid}`,
+        externalId:
+          item.headers.messageHeaderId?.trim() ||
+          (folder === "spam" ? `imap:${account.id}:spam:${item.uid}` : `imap:${account.id}:${item.uid}`),
         mailboxSelfEmail: account.email,
         headers: item.headers,
+        ownMailboxes,
+        folder,
+        loadBody: async () => {
+          // Cap the download: attachments are never needed for the text.
+          const msg = await client.fetchOne(
+            String(item.uid),
+            { source: { maxLength: 300_000 } } as any,
+            { uid: true },
+          );
+          const source = msg ? (msg as { source?: Buffer }).source : undefined;
+          return source ? parseInboxBody(source) : null;
+        },
       });
       if (item.uid > maxUid) maxUid = item.uid;
     }
 
-    return { ok: true, scanned: items.length, nextCursor: null, lastUid: maxUid };
+    return { ok: true, scanned: items.length, nextCursor: null, lastUid: maxUid, more };
   } finally {
     await client.logout().catch(() => undefined);
   }
@@ -429,10 +693,12 @@ async function writeCheckpoint(
   provider: ReplyProvider,
   providerAccountId: string,
   result: MailboxSyncResult,
-  meta: { nextCursor?: string | null; lastUid?: number | null },
+  meta: { nextCursor?: string | null; lastUid?: number | null; windowStart?: Date },
 ): Promise<void> {
   const now = new Date();
   if (result.ok) {
+    // A pass that left mail behind keeps its window start (see syncImapAccount).
+    const holdWindow = result.more === true;
     await prisma.mailboxSyncCheckpoint.upsert({
       where: { provider_providerAccountId: { provider, providerAccountId } },
       create: {
@@ -440,13 +706,13 @@ async function writeCheckpoint(
         provider,
         providerAccountId,
         syncState: "ok",
-        lastSyncedAt: now,
+        lastSyncedAt: holdWindow ? meta.windowStart ?? now : now,
         lastCursor: meta.nextCursor ?? null,
         lastUid: meta.lastUid ?? null,
       },
       update: {
         syncState: "ok",
-        lastSyncedAt: now,
+        ...(holdWindow ? {} : { lastSyncedAt: now }),
         lastError: null,
         lastErrorAt: null,
         lastCursor: meta.nextCursor ?? null,
@@ -478,30 +744,61 @@ export interface SyncSummary {
   imap: { processed: number; failed: number; unavailable: number };
 }
 
-/** One full pass over every reply-capable mailbox. Never throws. */
-export async function syncRepliesOnce(): Promise<SyncSummary> {
+/** Every connected mailbox address, lower-cased: mail between them is warm-up. */
+async function loadOwnMailboxes(): Promise<Set<string>> {
+  const [smtp, google, microsoft] = await Promise.all([
+    prisma.smtpAccount.findMany({ select: { email: true } }),
+    prisma.googleAccount.findMany({ select: { googleEmail: true } }),
+    prisma.microsoftAccount.findMany({ select: { microsoftEmail: true } }),
+  ]);
+  return new Set(
+    [
+      ...smtp.map((r) => r.email),
+      ...google.map((r) => r.googleEmail),
+      ...microsoft.map((r) => r.microsoftEmail),
+    ].map((e) => e.trim().toLowerCase()),
+  );
+}
+
+/** Run `fn` over `items` with at most `limit` in flight. */
+async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const run = async () => {
+    while (next < items.length) await fn(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+}
+
+/**
+ * One full pass over every reply-capable mailbox, or only `userId`'s when
+ * given (the inbox "Refresh" button). Mailboxes run 4 at a time. Never throws.
+ */
+export async function syncRepliesOnce(opts: { userId?: string } = {}): Promise<SyncSummary> {
   const summary: SyncSummary = {
     gmail: { processed: 0, failed: 0, unavailable: 0 },
     imap: { processed: 0, failed: 0, unavailable: 0 },
   };
+  const scope = opts.userId ? { userId: opts.userId } : {};
 
-  const [googleRows, smtpRows] = await Promise.all([
-    prisma.googleAccount.findMany({ where: { refreshTokenEncrypted: { not: null } } }),
-    prisma.smtpAccount.findMany({ where: { imapHost: { not: null } } }),
+  const [googleRows, smtpRows, ownMailboxes] = await Promise.all([
+    prisma.googleAccount.findMany({ where: { ...scope, refreshTokenEncrypted: { not: null } } }),
+    prisma.smtpAccount.findMany({ where: scope }),
+    loadOwnMailboxes(),
   ]);
 
-  const checkpoints = await prisma.mailboxSyncCheckpoint.findMany();
+  const checkpoints = await prisma.mailboxSyncCheckpoint.findMany({ where: scope });
   const cpByKey = new Map(
     checkpoints.map((c) => [`${c.provider}:${c.providerAccountId}`, c] as const),
   );
 
-  for (const row of googleRows) {
+  await eachLimited(googleRows, 4, async (row) => {
     const account = decryptAccount(row);
     const cp = cpByKey.get(`gmail:${row.id}`);
     const result = await safeSync(() =>
       syncGmailAccount(
         { ...account, scopes: row.scopes },
         { lastSyncedAt: cp?.lastSyncedAt ?? null, lastCursor: cp?.lastCursor ?? null, lastUid: null },
+        ownMailboxes,
       ),
     );
     await writeCheckpoint(row.userId, "gmail", row.id, result, {
@@ -511,27 +808,81 @@ export async function syncRepliesOnce(): Promise<SyncSummary> {
     if (result.ok) summary.gmail.processed++;
     else if (result.unavailable) summary.gmail.unavailable++;
     else summary.gmail.failed++;
-  }
+  });
 
-  for (const row of smtpRows) {
+  await eachLimited(smtpRows, 4, async (row) => {
+    if (!inboxImapConfigured(row)) {
+      summary.imap.unavailable++;
+      return;
+    }
     const cp = cpByKey.get(`imap:${row.id}`);
+    const windowStart = new Date(
+      cp?.lastSyncedAt ? cp.lastSyncedAt.getTime() : Date.now() - env.REPLY_BACKFILL_DAYS * 86_400_000,
+    );
     const result = await safeSync(() =>
-      syncImapAccount(row, {
-        lastSyncedAt: cp?.lastSyncedAt ?? null,
-        lastCursor: null,
-        lastUid: cp?.lastUid ?? null,
-      }),
+      syncImapAccount(
+        row,
+        { lastSyncedAt: cp?.lastSyncedAt ?? null, lastCursor: null, lastUid: cp?.lastUid ?? null },
+        ownMailboxes,
+      ),
     );
     await writeCheckpoint(row.userId, "imap", row.id, result, {
       nextCursor: null,
       lastUid: result.ok ? result.lastUid : undefined,
+      windowStart,
     });
     if (result.ok) summary.imap.processed++;
     else if (result.unavailable) summary.imap.unavailable++;
     else summary.imap.failed++;
-  }
+
+    // Spam folder: its own UID space, so its own checkpoint ("imap-spam").
+    const spamCp = cpByKey.get(`imap-spam:${row.id}`);
+    const spamStart = new Date(
+      spamCp?.lastSyncedAt ? spamCp.lastSyncedAt.getTime() : Date.now() - env.REPLY_BACKFILL_DAYS * 86_400_000,
+    );
+    const spam = await safeSync(() =>
+      syncImapAccount(
+        row,
+        { lastSyncedAt: spamCp?.lastSyncedAt ?? null, lastCursor: null, lastUid: spamCp?.lastUid ?? null },
+        ownMailboxes,
+        "spam",
+      ),
+    );
+    await writeCheckpoint(row.userId, "imap-spam" as ReplyProvider, row.id, spam, {
+      nextCursor: null,
+      lastUid: spam.ok ? spam.lastUid : undefined,
+      windowStart: spamStart,
+    });
+  });
 
   return summary;
+}
+
+/** True when the mailbox has IMAP saved or a known provider fallback. */
+function inboxImapConfigured(row: ImapAccountRow): boolean {
+  if (row.imapHost?.trim()) return true;
+  const h = (row.host ?? "").trim().toLowerCase();
+  return ["smtp.gmail.com", "smtp.googlemail.com", "smtp.office365.com", "smtp-mail.outlook.com"].includes(h);
+}
+
+/**
+ * Re-read the last `days` of every mailbox `userId` owns. Existing reply rows
+ * get their body and lead attribution filled in; new ones are added. The next
+ * sync passes do the work, resuming by UID until the window is covered.
+ */
+export async function rescanInboxes(userId: string, days: number): Promise<number> {
+  const accounts = await prisma.smtpAccount.findMany({ where: { userId }, select: { id: true } });
+  const since = new Date(Date.now() - days * 86_400_000);
+  for (const a of accounts) {
+    for (const provider of ["imap", "imap-spam"]) {
+      await prisma.mailboxSyncCheckpoint.upsert({
+        where: { provider_providerAccountId: { provider, providerAccountId: a.id } },
+        create: { userId, provider, providerAccountId: a.id, lastSyncedAt: since, lastUid: 0 },
+        update: { lastSyncedAt: since, lastUid: 0 },
+      });
+    }
+  }
+  return accounts.length;
 }
 
 /** Bounded retention: purge detailed event rows older than TRACKING_RETENTION_DAYS. */
@@ -551,6 +902,15 @@ async function safeSync(fn: () => Promise<MailboxSyncResult>): Promise<MailboxSy
     return await fn();
   } catch (err) {
     const message = err instanceof Error ? err.message : "unknown error";
+    // Server logs only (never stored or sent to a browser). imapflow puts the
+    // server's own reply in responseText, e.g. Gmail's "[ALERT] ..." reason.
+    const detail = (err as { responseText?: string; serverResponseCode?: string }) ?? {};
+    console.error(
+      "[reply-worker] mailbox sync failed:",
+      message.slice(0, 200),
+      detail.serverResponseCode ?? "",
+      (detail.responseText ?? "").slice(0, 300),
+    );
     // Never surface provider text into a stored field that could be echoed to
     // a browser (credentials can leak through IMAP/OAuth error strings) — keep
     // only the error kind.

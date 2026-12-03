@@ -156,7 +156,19 @@ interface SendAccount {
   signatureOverride: string | null;
 }
 
+/** How many due recipients one tick looks at (see processDueRecipients). */
+const DUE_WINDOW = 300;
+/** Recipients actually handled (sent / failed / skipped) per tick. */
+const MAX_PROCESSED_PER_TICK = 10;
+
+/** Why the last tick skipped recipients (returned by the cron endpoint). */
+export const lastTickSkips: Record<string, number> = {};
+function skip(reason: string) {
+  lastTickSkips[reason] = (lastTickSkips[reason] ?? 0) + 1;
+}
+
 export async function processDueRecipients(): Promise<number> {
+  for (const k of Object.keys(lastTickSkips)) delete lastTickSkips[k];
   const now = new Date();
   const due = await prisma.campaignRecipient.findMany({
     where: {
@@ -182,9 +194,16 @@ export async function processDueRecipients(): Promise<number> {
     // `id` is a cuid: unique, immutable, and stable, so it is a correct
     // tie-breaker. `[{createdAt},{id}]` makes the selection reproducible and
     // matches the composite index in the migration added for it.
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    take: 10,
+    // Higher-priority campaigns first; within a priority, oldest first with id
+    // as the total-order tie-breaker (see above).
+    orderBy: [{ campaign: { priority: "desc" } }, { createdAt: "asc" }, { id: "asc" }],
+    // A wide window: with only 10 rows, when those 10 belonged to mailboxes at
+    // their daily limit every tick skipped them all and the other mailboxes
+    // never got a turn (the whole queue stalled). Mailboxes found blocked are
+    // remembered below, so their remaining rows are passed over cheaply.
+    take: DUE_WINDOW,
   });
+  lastTickSkips.due = due.length;
   if (due.length === 0) return 0;
 
   // Settings + suppression lists are per-owner; cache within this tick.
@@ -240,8 +259,12 @@ export async function processDueRecipients(): Promise<number> {
   }
 
   let processed = 0;
+  const blockedAccounts = new Set<string>();
 
   for (const rec of due) {
+    // Same per-tick work as before (10 recipients handled); the wider window
+    // only lets rows of free mailboxes through when earlier ones are blocked.
+    if (processed >= MAX_PROCESSED_PER_TICK) break;
     // The recipient's FROZEN mailbox assignment — written once when the
     // campaign started — decides the sender. Retries and worker restarts keep
     // reading this same row, so a recipient can never silently switch
@@ -284,13 +307,15 @@ export async function processDueRecipients(): Promise<number> {
     const settings = await settingsFor(rec.campaign.userId);
 
     // Account-level rate-limit backoff (persisted across restarts).
-    if (isQuotaPaused(account.quotaPausedUntil)) {
+    // A mailbox already found unable to send this tick: pass its rows over.
+    if (blockedAccounts.has(account.id)) {
+      skip("mailbox_busy");
       continue;
     }
 
-    // Per-account rate limiter: messages/min + minimum delay.
-    const policy = ratePolicy(settings);
-    if (!limiter.canSend(account.id, policy)) {
+    if (isQuotaPaused(account.quotaPausedUntil)) {
+      skip("quota_paused");
+      blockedAccounts.add(account.id);
       continue;
     }
 
@@ -298,9 +323,20 @@ export async function processDueRecipients(): Promise<number> {
     // mailbox that has spent its budget is skipped until the counter resets
     // with the date; the campaign stays active, so its other mailboxes keep
     // sending today and this one picks up again tomorrow without a manual
-    // resume (same behaviour as the follow-up worker).
+    // resume (same behaviour as the follow-up worker). Checked BEFORE the
+    // rate limiter so a capped mailbox never spends a rate-limit token.
     const sentToday = await todaySentFor(provider, account.id, rec.campaign.userId);
     if (sentToday >= settings.dailySendLimit) {
+      skip("daily_limit");
+      blockedAccounts.add(account.id);
+      continue;
+    }
+
+    // Per-account rate limiter: messages/min + minimum delay.
+    const policy = ratePolicy(settings);
+    if (!limiter.canSend(account.id, policy)) {
+      skip("mailbox_spacing");
+      blockedAccounts.add(account.id);
       continue;
     }
 

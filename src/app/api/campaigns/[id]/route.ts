@@ -5,7 +5,7 @@ import { campaignUpdateSchema } from "@/lib/validation";
 import { assertSameOrigin, badRequest, forbidden, jsonResponse, notFound } from "@/lib/http";
 import type { RecipientStatus } from "@/lib/campaigns";
 import { normalizeFollowUpSteps, validateFollowUpSteps } from "@/lib/followups/plan";
-import { replaceFollowUpSteps } from "@/lib/followups/service";
+import { createFirstFollowUpJob, replaceFollowUpSteps } from "@/lib/followups/service";
 
 const STATUS_KEYS: RecipientStatus[] = ["pending", "sending", "sent", "failed", "skipped"];
 
@@ -84,20 +84,24 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
   const parsed = campaignUpdateSchema.safeParse(body);
   if (!parsed.success) return badRequest(parsed.error.issues[0]?.message ?? "Invalid update");
 
-  // Template, sending mailboxes and the follow-up sequence are frozen once a
-  // campaign has started. Tracking and the verification gate are read by the
-  // worker on every tick, so they stay editable while a campaign runs. The
-  // check runs before any write so a mixed request is rejected as a whole.
+  // Sending mailboxes and the follow-up sequence are frozen once a campaign
+  // has started. The template, tracking and the verification gate are read by
+  // the worker on every tick, so they stay editable while a campaign runs: a
+  // new template applies to recipients not yet sent (sent ones keep their
+  // recorded subject). The check runs before any write so a mixed request is
+  // rejected as a whole.
   const editableWhileRunning = campaign.status === "draft" || campaign.status === "stopped";
-  const touchesLockedFields =
-    parsed.data.templateId !== undefined ||
-    parsed.data.smtpAccountIds !== undefined ||
-    parsed.data.followUps !== undefined ||
-    parsed.data.followUpEnabled !== undefined;
-  if (!editableWhileRunning && touchesLockedFields) {
-    return badRequest(
-      "The email template, sending mailboxes and follow-ups can only be changed before a campaign starts",
-    );
+  if (!editableWhileRunning && parsed.data.smtpAccountIds !== undefined) {
+    return badRequest("Sending mailboxes can only be changed before a campaign starts");
+  }
+  // A running campaign may gain a follow-up sequence, but its steps can only
+  // be (re)defined while no follow-up has been scheduled yet: jobs reference
+  // their step rows.
+  if (!editableWhileRunning && parsed.data.followUps !== undefined) {
+    const jobs = await prisma.followUpJob.count({ where: { campaignId: campaign.id } });
+    if (jobs > 0) {
+      return badRequest("Follow-up steps can't be changed once follow-ups have been scheduled");
+    }
   }
 
   // Verification gate change — allowed whenever (the worker reads the policy
@@ -106,6 +110,14 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
     await prisma.campaign.update({
       where: { id: campaign.id },
       data: { verificationPolicy: parsed.data.verificationPolicy },
+    });
+  }
+
+  // Send priority — read by the worker every tick, so editable any time.
+  if (parsed.data.priority !== undefined) {
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { priority: parsed.data.priority },
     });
   }
 
@@ -151,6 +163,17 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
       where: { id: campaign.id },
       data: { followUpEnabled: parsed.data.followUpEnabled },
     });
+    // Turned on mid-campaign: recipients already emailed get step 1 too,
+    // timed from their own send (a past-due one goes out on the next tick).
+    if (parsed.data.followUpEnabled && !editableWhileRunning) {
+      const sent = await prisma.campaignRecipient.findMany({
+        where: { campaignId: campaign.id, status: "sent", isTest: false, sentAt: { not: null } },
+        select: { id: true, sentAt: true },
+      });
+      for (const r of sent) {
+        await createFirstFollowUpJob({ campaignId: campaign.id, recipientId: r.id, sentAt: r.sentAt! });
+      }
+    }
   }
 
   // Template change (legacy behaviour, unchanged).

@@ -142,8 +142,157 @@ describe("syncRepliesOnce", () => {
     await createSmtpAccount(prisma, user.id, { email: "noimap@test.example", imapHost: null });
 
     const summary = await worker.syncRepliesOnce();
-    expect(summary.imap.processed + summary.imap.failed + summary.imap.unavailable).toBe(0);
+    // Reported as unavailable, but never connected to and never checkpointed.
+    expect(summary.imap.processed + summary.imap.failed).toBe(0);
+    expect(summary.imap.unavailable).toBe(1);
     expect(await prisma.mailboxSyncCheckpoint.count()).toBe(0);
+  });
+
+  it("reads a Gmail SMTP mailbox with no IMAP saved through imap.gmail.com", async () => {
+    const user = await createUser(prisma, `g-${Date.now()}@test.example`);
+    const acct = await createSmtpAccount(prisma, user.id, { email: "gm@test.example", imapHost: null });
+    await prisma.smtpAccount.update({ where: { id: acct.id }, data: { host: "smtp.gmail.com" } });
+    const cfg = worker.inboxImapConfig({ ...(await prisma.smtpAccount.findUniqueOrThrow({ where: { id: acct.id } })) });
+    expect(cfg?.host).toBe("imap.gmail.com");
+    expect(cfg?.port).toBe(993);
+
+    const summary = await worker.syncRepliesOnce();
+    // The mocked server refuses the login: it was attempted, and checkpointed.
+    expect(summary.imap.failed).toBe(1);
+    const cp = await prisma.mailboxSyncCheckpoint.findFirst({ where: { providerAccountId: acct.id } });
+    expect(cp?.syncState).toBe("error");
+  });
+});
+
+describe("unified inbox ingestion", () => {
+  async function sentRecipient(email: string) {
+    const user = await createUser(prisma, `u-${Date.now()}-${Math.random()}@test.example`);
+    const campaign = await prisma.campaign.create({ data: { userId: user.id, name: "Owners" } });
+    const recipient = await prisma.campaignRecipient.create({
+      data: { campaignId: campaign.id, recipient: email, status: "sent", sentAt: new Date(), googleMessageId: "<abc123@smtp.example>" },
+    });
+    return { user, campaign, recipient };
+  }
+
+  it("links a reply without a tracking token to the lead by sender and stores its body", async () => {
+    const { user, campaign, recipient } = await sentRecipient("Lead@Clinic.example");
+    const res = await worker.ingestInboundMessage({
+      userId: user.id,
+      provider: "imap",
+      providerAccountId: "acct-1",
+      externalId: "<r1@clinic.example>",
+      mailboxSelfEmail: "mark@ours.example",
+      headers: { sender: "lead@clinic.example", subject: "Interested", receivedAt: new Date() },
+      ownMailboxes: new Set(["mark@ours.example"]),
+      loadBody: async () => ({ fromName: "Dr Lead", text: "Yes, call me Tuesday.\n\nOn Mon, Mark wrote:\n> Hi" }),
+    });
+    expect(res).toBe("recorded");
+    const row = await prisma.emailReplyEvent.findFirstOrThrow({ where: { userId: user.id } });
+    expect(row.matched).toBe(true);
+    expect(row.campaignId).toBe(campaign.id);
+    expect(row.recipientId).toBe(recipient.id);
+    expect(row.fromName).toBe("Dr Lead");
+    expect(row.snippet).toBe("Yes, call me Tuesday.");
+    expect(row.toEmail).toBe("mark@ours.example");
+    expect(row.isRead).toBe(false);
+  });
+
+  it("links by In-Reply-To matching the stored Message-ID", async () => {
+    const { user, recipient } = await sentRecipient("x@clinic.example");
+    await worker.ingestInboundMessage({
+      userId: user.id,
+      provider: "imap",
+      providerAccountId: "acct-1",
+      externalId: "<r2@other.example>",
+      mailboxSelfEmail: "mark@ours.example",
+      headers: { sender: "assistant@other.example", subject: "Re: hello", inReplyTo: "<abc123@smtp.example>", receivedAt: new Date() },
+      loadBody: async () => ({ fromName: null, text: "Forwarded to the doctor." }),
+    });
+    const row = await prisma.emailReplyEvent.findFirstOrThrow({ where: { userId: user.id } });
+    expect(row.recipientId).toBe(recipient.id);
+  });
+
+  it("skips warm-up mail between our own mailboxes but keeps all other mail with a kind", async () => {
+    const { user } = await sentRecipient("y@clinic.example");
+    const base = {
+      userId: user.id,
+      provider: "imap" as const,
+      providerAccountId: "acct-1",
+      mailboxSelfEmail: "mark@ours.example",
+      ownMailboxes: new Set(["mark@ours.example", "lucas@ours.example"]),
+      loadBody: async () => ({ fromName: null, text: "x" }),
+    };
+    expect(
+      await worker.ingestInboundMessage({ ...base, externalId: "<w1@x>", headers: { sender: "lucas@ours.example", subject: "Re: catch up" } }),
+    ).toBe("skipped");
+    expect(
+      await worker.ingestInboundMessage({ ...base, externalId: "<n1@x>", headers: { sender: "news@shop.example", subject: "Sale" } }),
+    ).toBe("recorded");
+    expect(
+      await worker.ingestInboundMessage({
+        ...base,
+        externalId: "<a1@x>",
+        folder: "spam",
+        headers: { sender: "y@clinic.example", subject: "Out of office", autoSubmitted: "auto-replied" },
+      }),
+    ).toBe("recorded");
+    const rows = await prisma.emailReplyEvent.findMany({ where: { userId: user.id }, orderBy: { externalId: "asc" } });
+    expect(rows.map((r) => [r.externalId, r.kind, r.folder, r.matched])).toEqual([
+      ["<a1@x>", "auto_reply", "spam", false],
+      ["<n1@x>", "other", "inbox", false],
+    ]);
+    // The auto-reply is linked to the lead for display, but never counts as a reply.
+    expect(rows[0].recipientId).not.toBeNull();
+    expect(await prisma.emailReplyEvent.count({ where: { userId: user.id, matched: true } })).toBe(0);
+  });
+
+  it("fills the body of a reply recorded before the inbox existed", async () => {
+    const { user, recipient } = await sentRecipient("z@clinic.example");
+    await prisma.emailReplyEvent.create({
+      data: {
+        userId: user.id, provider: "imap", providerAccountId: "acct-1", externalId: "<old@clinic.example>",
+        sender: "z@clinic.example", subject: "Re: hi", receivedAt: new Date(), matched: false, unmatchedReason: "no_reference",
+      },
+    });
+    await worker.ingestInboundMessage({
+      userId: user.id, provider: "imap", providerAccountId: "acct-1", externalId: "<old@clinic.example>",
+      mailboxSelfEmail: "mark@ours.example", headers: { sender: "z@clinic.example", subject: "Re: hi", receivedAt: new Date() },
+      loadBody: async () => ({ fromName: "Zed", text: "Not interested." }),
+    });
+    const rows = await prisma.emailReplyEvent.findMany({ where: { userId: user.id } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].bodyText).toBe("Not interested.");
+    expect(rows[0].matched).toBe(true);
+    expect(rows[0].recipientId).toBe(recipient.id);
+  });
+});
+
+describe("inbox noise filter", () => {
+  it("skips bounce notices and DMARC reports", async () => {
+    const user = await createUser(prisma, `d-${Date.now()}@test.example`);
+    const base = {
+      userId: user.id,
+      provider: "imap" as const,
+      providerAccountId: "acct-d",
+      mailboxSelfEmail: "mark@ours.example",
+      loadBody: async () => ({ fromName: null, text: "x" }),
+    };
+    for (const [id, headers] of [
+      ["<b1@x>", { sender: "mailer-daemon@googlemail.com", subject: "Delivery Status Notification (Failure)" }],
+      ["<d1@x>", { sender: "noreply-dmarc-support@google.com", subject: "Report domain: ours.example Submitter: google.com" }],
+      ["<d2@x>", { sender: "reports@other.example", subject: "[Preview] Report Domain: ours.example" }],
+    ] as const) {
+      expect(await worker.ingestInboundMessage({ ...base, externalId: id, headers })).toBe("skipped");
+    }
+    expect(await prisma.emailReplyEvent.count({ where: { userId: user.id } })).toBe(0);
+  });
+});
+
+describe("stripQuotedReply", () => {
+  it("cuts Gmail and Outlook quoted history", () => {
+    expect(worker.stripQuotedReply("Sounds good\n\nOn Tue, Dec 1, 2026 at 9:00 AM Mark <m@x.com> wrote:\n> old")).toBe("Sounds good");
+    expect(worker.stripQuotedReply("Sure\n\nFrom: Mark\nSent: Monday\nTo: me")).toBe("Sure");
+    expect(worker.stripQuotedReply("Thanks\n-----Original Message-----\nold")).toBe("Thanks");
   });
 });
 

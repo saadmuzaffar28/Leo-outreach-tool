@@ -1,4 +1,4 @@
-import { processDueRecipients, markCompletedCampaigns } from "@/lib/worker";
+import { processDueRecipients, markCompletedCampaigns, lastTickSkips } from "@/lib/worker";
 import { processDueFollowUps } from "@/lib/followups/worker";
 import { requireCronSecret } from "@/lib/cron-auth";
 import { jsonResponse } from "@/lib/http";
@@ -32,6 +32,7 @@ export async function GET(req: Request) {
       ok: true,
       tick: "campaigns",
       processed,
+      skips: { ...lastTickSkips },
       followUpsProcessed,
       completedCampaigns: completed.length,
       durationMs: Date.now() - started,

@@ -85,7 +85,7 @@ async function collectMailboxSignals(opts: {
     }),
     prisma.emailReplyEvent.groupBy({
       by: ["matched"],
-      where: { userId, providerAccountId: mailboxId, createdAt: { gte: since } },
+      where: { userId, providerAccountId: mailboxId, kind: "reply", createdAt: { gte: since } },
       _count: { _all: true },
     }),
     prisma.mailboxSyncCheckpoint.findUnique({
@@ -310,6 +310,7 @@ export async function getMailboxActivity(opts: {
             userId: opts.userId,
             provider: replyProvider,
             providerAccountId: opts.mailboxId,
+            kind: "reply",
             createdAt: { gte: opts.since },
             ...campaignWhere,
           },
