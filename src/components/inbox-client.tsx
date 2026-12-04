@@ -21,6 +21,7 @@ type Item = {
   repliedByUs: boolean;
   kind: string;
   folder: string;
+  optOut: boolean;
 };
 
 type Detail = {
@@ -36,6 +37,7 @@ type Detail = {
   matched: boolean;
   kind: string;
   folder: string;
+  optOut: boolean;
   body: string | null;
   fullBody: string | null;
   bodyMissing: boolean;
@@ -102,6 +104,7 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
   const [removing, setRemoving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const firstSync = useRef(false);
+  const replyBox = useRef<HTMLTextAreaElement>(null);
 
   const load = useCallback(
     async (opts: { append?: boolean } = {}) => {
@@ -210,7 +213,7 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
   async function removeContact() {
     if (!detail) return;
     const who = detail.fromName ? `${detail.fromName} <${detail.sender}>` : detail.sender;
-    if (!window.confirm(`Remove ${who}?
+    if (!window.confirm(`Suppress ${who}?
 
 They are added to the suppression list, every follow-up to them stops, and Leo never emails them again.`)) return;
     setRemoving(true);
@@ -218,11 +221,11 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
     try {
       const res = await fetch(`/api/inbox/${detail.id}/remove`, { method: "POST" });
       const data = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(data?.error ?? "Could not remove");
-      setNotice(`Removed ${data.emails.join(", ")}. ${data.followUpsStopped} follow-up${data.followUpsStopped === 1 ? "" : "s"} stopped.`);
+      if (!res.ok) throw new Error(data?.error ?? "Could not suppress");
+      setNotice(`Suppressed ${data.emails.join(", ")}. ${data.followUpsStopped} follow-up${data.followUpsStopped === 1 ? "" : "s"} stopped.`);
       setDetail({ ...detail, suppressed: true });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not remove");
+      setError(e instanceof Error ? e.message : "Could not suppress");
     } finally {
       setRemoving(false);
     }
@@ -264,14 +267,14 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
   const RemoveButton = () =>
     detail ? (
       detail.suppressed ? (
-        <span className="ml-auto rounded bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-500">Removed · never emailed again</span>
+        <span className="ml-auto rounded bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-500">Suppressed · never emailed again</span>
       ) : (
         <button
           onClick={removeContact}
           disabled={removing}
           className="ml-auto rounded-lg border border-red-200 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
         >
-          {removing ? "Removing…" : "Remove this email"}
+          {removing ? "Suppressing…" : "Suppress"}
         </button>
       )
     ) : null;
@@ -379,6 +382,9 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600">to {i.mailbox}</span>
                       ) : null}
                       <KindBadges kind={i.kind} folder={i.folder} />
+                      {i.optOut ? (
+                        <span className="rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700">Opt-out</span>
+                      ) : null}
                       {i.campaignName ? (
                         <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[11px] text-violet-700">{i.campaignName}</span>
                       ) : null}
@@ -479,6 +485,26 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
                   </>
                 )}
 
+                {detail.optOut && !detail.suppressed ? (
+                  <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3">
+                    <p className="flex-1 text-sm text-red-800">
+                      This reply looks like an opt-out request (unsubscribe / no thanks). Suppress them so Leo never emails them again.
+                    </p>
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                  {detail.canReply ? (
+                    <button
+                      onClick={() => replyBox.current?.focus()}
+                      className="rounded-lg bg-brand-600 px-3 py-2 text-sm font-semibold text-white hover:bg-brand-700"
+                    >
+                      Reply
+                    </button>
+                  ) : null}
+                  <RemoveButton />
+                </div>
+
                 {detail.sentReplies.map((s) => (
                   <div key={s.id} className="ml-6 rounded-lg border border-emerald-100 bg-emerald-50/60 px-4 py-3">
                     <p className="text-xs text-emerald-800">
@@ -508,6 +534,7 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
                 {detail.canReply ? (
                   <>
                     <textarea
+                      ref={replyBox}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       rows={5}
@@ -523,14 +550,12 @@ They are added to the suppression list, every follow-up to them stops, and Leo n
                         {sending ? "Sending…" : "Send reply"}
                       </button>
                       <span className="text-xs text-slate-500">Sent from {detail.mailbox} in the same thread, with its signature.</span>
-                      <RemoveButton />
                     </div>
                     {error ? <p className="mt-2 text-sm text-red-600">{error}</p> : null}
                   </>
                 ) : (
                   <div className="flex items-center gap-3">
                     <p className="text-xs text-slate-500">Reply from the mailbox itself; this one cannot send from Leo.</p>
-                    <RemoveButton />
                   </div>
                 )}
                 {notice ? <p className="mt-2 text-sm text-emerald-700">{notice}</p> : null}

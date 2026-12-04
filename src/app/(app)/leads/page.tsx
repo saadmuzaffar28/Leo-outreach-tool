@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { PageHeader, Card, CardHeader, ButtonLink, TextInput, EmptyState, Button } from "@/components/ui";
+import { PageHeader, Card, CardHeader, ButtonLink, TextInput, EmptyState, Button, Avatar } from "@/components/ui";
 import { SectionTabs } from "@/components/section-tabs";
 import { ContactsManager } from "@/components/sms/contacts-manager";
 import { LeadImport } from "@/components/lead-import";
@@ -189,7 +189,7 @@ export default async function LeadsPage({ searchParams }: { searchParams: Search
               <TextInput
                 name="q"
                 defaultValue={q}
-                placeholder="Search name, email, practice…"
+                placeholder="Search name, email, company…"
                 className="w-64"
               />
               <input type="hidden" name="sort" value={sort} />
@@ -226,58 +226,65 @@ export default async function LeadsPage({ searchParams }: { searchParams: Search
             }
           />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-slate-100 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="px-6 py-3">Name</th>
-                  <th className="px-4 py-3">Email</th>
-                  <th className="px-4 py-3">Verified</th>
-                  <th className="px-4 py-3">Practice</th>
-                  <th className="px-4 py-3">Phone</th>
-                  <th className="px-4 py-3">Custom 1</th>
-                  <th className="px-4 py-3">Custom 2</th>
-                  <th className="px-4 py-3">Added</th>
-                  <th className="px-6 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {leads.map((l) => (
-                  <tr key={l.id} className="hover:bg-slate-50">
-                    <td className="px-6 py-3 font-medium text-slate-900">
-                      {l.firstName} {l.lastName ?? ""}
-                    </td>
-                    <td className="px-4 py-3">{l.email}</td>
-                    <td className="px-4 py-3">
-                      <VerificationBadge
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Contact</th>
+                <th>Email</th>
+                <th>Verified</th>
+                <th>Company</th>
+                <th>Phone</th>
+                <th>Custom 1</th>
+                <th>Custom 2</th>
+                <th>Added</th>
+                <th className="text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {leads.map((l) => (
+                <tr key={l.id}>
+                  <td>
+                    <div className="flex items-center gap-2.5">
+                      <Avatar
+                        name={`${l.firstName ?? ""} ${l.lastName ?? ""}`.trim()}
                         email={l.email}
-                        initialStatus={verificationMap.get(l.email.trim().toLowerCase())?.status ?? null}
-                        initialConfidence={verificationMap.get(l.email.trim().toLowerCase())?.confidence ?? null}
+                        size="sm"
                       />
-                    </td>
-                    <td className="px-4 py-3 text-slate-600">{l.practiceName ?? "—"}</td>
-                    <td className="px-4 py-3 text-slate-600">{l.phone ?? "—"}</td>
-                    <td className="px-4 py-3 text-slate-600">{l.customField1 ?? "—"}</td>
-                    <td className="px-4 py-3 text-slate-600">{l.customField2 ?? "—"}</td>
-                    <td className="px-4 py-3 text-slate-500">
-                      {l.createdAt.toLocaleDateString()}
-                    </td>
-                    <td className="px-6 py-3 text-right">
-                      {activeGroup ? (
-                        <RemoveFromGroupButton
-                          groupId={activeGroup.id}
-                          leadId={l.id}
-                          email={l.email}
-                        />
-                      ) : (
-                        <DeleteLeadButton id={l.id} email={l.email} />
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                      <span className="font-medium text-slate-900">
+                        {l.firstName} {l.lastName ?? ""}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="text-slate-600">{l.email}</td>
+                  <td>
+                    <VerificationBadge
+                      email={l.email}
+                      initialStatus={verificationMap.get(l.email.trim().toLowerCase())?.status ?? null}
+                      initialConfidence={verificationMap.get(l.email.trim().toLowerCase())?.confidence ?? null}
+                    />
+                  </td>
+                  <td className="text-slate-600">{l.practiceName ?? "—"}</td>
+                  <td className="text-slate-600">{l.phone ?? "—"}</td>
+                  <td className="text-slate-600">{l.customField1 ?? "—"}</td>
+                  <td className="text-slate-600">{l.customField2 ?? "—"}</td>
+                  <td className="whitespace-nowrap text-slate-500">
+                    {l.createdAt.toLocaleDateString()}
+                  </td>
+                  <td className="text-right">
+                    {activeGroup ? (
+                      <RemoveFromGroupButton
+                        groupId={activeGroup.id}
+                        leadId={l.id}
+                        email={l.email}
+                      />
+                    ) : (
+                      <DeleteLeadButton id={l.id} email={l.email} />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
 
         {totalPages > 1 ? (

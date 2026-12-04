@@ -2,35 +2,81 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  @apply bg-canvas text-slate-900 antialiased;
-  font-feature-settings: "cv11", "ss01";
-}
-
 @layer base {
-  /* CRM-style data tables: tinted header row, roomy cells, row hover. */
-  table thead {
-    @apply bg-slate-50/80;
+  :root {
+    --font-sans: "Inter";
   }
-  table thead th {
-    @apply text-[11px] font-semibold uppercase tracking-wider text-slate-500;
+
+  html {
+    -webkit-text-size-adjust: 100%;
   }
-  table tbody tr {
-    @apply transition-colors;
+
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
-  table tbody tr:hover {
-    @apply bg-slate-50/70;
+
+  /* Numbers in tables and KPIs should line up. Proportional figures make
+     dense dashboards look ragged. */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
+
   ::selection {
     @apply bg-brand-100 text-brand-900;
   }
+
+  /* A visible, consistent focus ring everywhere. Several components previously
+     relied on the browser default, which disappears on dark button fills. */
+  :focus-visible {
+    @apply outline-none ring-2 ring-brand-500/60 ring-offset-1 ring-offset-white;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full border-2 border-solid border-transparent bg-slate-300 bg-clip-content;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-slate-400 bg-clip-content;
+  }
 }
 
-/* Slim dark scrollbars inside the sidebar. */
-.bg-sidebar ::-webkit-scrollbar {
-  width: 6px;
+@layer components {
+  /* Shared table skin. Pages that still write raw <table> markup get the same
+     rhythm as the ones using the Table primitives. */
+  .data-table {
+    @apply w-full border-collapse text-left text-sm;
+  }
+  .data-table thead th {
+    @apply whitespace-nowrap border-b border-slate-200 bg-slate-50/70 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 first:pl-5 last:pr-5;
+  }
+  .data-table tbody td {
+    @apply border-b border-slate-100 px-4 py-3 align-middle text-slate-600 first:pl-5 last:pr-5;
+  }
+  .data-table tbody tr:last-child td {
+    @apply border-b-0;
+  }
+  .data-table tbody tr {
+    @apply transition-colors duration-150 hover:bg-slate-50/80;
+  }
+
+  .surface {
+    @apply rounded-2xl border border-slate-200/90 bg-white shadow-card;
+  }
 }
-.bg-sidebar ::-webkit-scrollbar-thumb {
-  background: rgb(255 255 255 / 0.08);
-  border-radius: 9999px;
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

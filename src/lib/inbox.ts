@@ -29,6 +29,23 @@ export interface InboxListItem {
   repliedByUs: boolean;
   kind: string;
   folder: string;
+  /** The reply reads like an opt-out request ("unsubscribe", "no thanks"…). */
+  optOut: boolean;
+}
+
+/**
+ * Does this reply ask us to stop? Matches the usual wording of an opt-out
+ * ("unsubscribe", "remove me", "no thanks", "not interested", "stop emailing")
+ * in the subject or the reply text (quoted history excluded), so the inbox can
+ * flag it and offer Suppress. A hint only: nothing is suppressed automatically.
+ */
+const OPT_OUT_RE =
+  /\b(unsubscribe|opt[\s-]?out|remove (me|us|my email|this email)|take (me|us) off|(please )?stop (emailing|e-?mailing|contacting|sending)|do not (email|contact)|don'?t (email|contact)|no,? thanks?|no thank you|not interested|no longer interested|leave me alone|wrong (person|contact)|not the right person)\b/i;
+
+export function looksLikeOptOut(subject: string | null | undefined, text: string | null | undefined): boolean {
+  const head = (text ?? "").slice(0, 600);
+  return OPT_OUT_RE.test(`${subject ?? ""}
+${head}`);
 }
 
 export async function listInbox(
@@ -106,6 +123,7 @@ export async function listInbox(
       repliedByUs: r._count.sentReplies > 0,
       kind: r.kind,
       folder: r.folder,
+      optOut: r.kind === "reply" && looksLikeOptOut(r.subject, r.snippet),
     };
   });
   const nextBefore = rows.length > take ? page[page.length - 1].receivedAt.toISOString() : null;
@@ -164,6 +182,7 @@ export async function getInboxMessage(userId: string, id: string) {
     kind: row.kind,
     folder: row.folder,
     body: full ? stripQuotedReply(full) : null,
+    optOut: row.kind === "reply" && looksLikeOptOut(row.subject, full ? stripQuotedReply(full) : row.snippet),
     fullBody: full || null,
     bodyMissing: row.bodyText === null,
     original: recipient
