@@ -43,6 +43,7 @@ import {
 import { getSendSettings, type SendSettingsData } from "@/lib/settings";
 import { sendRateLimiter, type SendRatePolicy } from "@/lib/rate-limiter";
 import { createFirstFollowUpJob } from "@/lib/followups/service";
+import { mailboxBounceRate } from "@/lib/bounce-report";
 import { processDueFollowUps } from "@/lib/followups/worker";
 
 let shuttingDown = false;
@@ -170,39 +171,58 @@ function skip(reason: string) {
 export async function processDueRecipients(): Promise<number> {
   for (const k of Object.keys(lastTickSkips)) delete lastTickSkips[k];
   const now = new Date();
-  const due = await prisma.campaignRecipient.findMany({
-    where: {
-      campaign: { status: "active" },
-      OR: [{ status: "pending" }, { status: "sending", nextAttemptAt: { lte: now } }],
-    },
-    include: {
-      smtpAccount: true,
-      campaign: { include: { googleAccount: true, microsoftAccount: true, smtpAccount: true, template: true } },
-      lead: true,
-    },
-    // Ordering MUST be a total order.
-    //
-    // `createdAt` alone is NOT unique: every seed written by the same `start`
-    // shares one timestamp to millisecond precision, and Postgres is then free
-    // to return equal-key rows in ANY order -- it does not, and must not, be
-    // relied upon to. With `take: 10` that non-determinism is not cosmetic: the
-    // window is decided before anything is sent, so whichever 10 rows the
-    // planner happened to pick win every tick and the rows *behind* them in the
-    // tie can be starved indefinitely. That is exactly how a recipient was left
-    // stuck in `sending` while the other 459 queued behind it all went out.
-    //
-    // `id` is a cuid: unique, immutable, and stable, so it is a correct
-    // tie-breaker. `[{createdAt},{id}]` makes the selection reproducible and
-    // matches the composite index in the migration added for it.
-    // Higher-priority campaigns first; within a priority, oldest first with id
-    // as the total-order tie-breaker (see above).
-    orderBy: [{ campaign: { priority: "desc" } }, { createdAt: "asc" }, { id: "asc" }],
-    // A wide window: with only 10 rows, when those 10 belonged to mailboxes at
-    // their daily limit every tick skipped them all and the other mailboxes
-    // never got a turn (the whole queue stalled). Mailboxes found blocked are
-    // remembered below, so their remaining rows are passed over cheaply.
-    take: DUE_WINDOW,
+  const dueWhere = {
+    campaign: { status: "active" },
+    OR: [{ status: "pending" }, { status: "sending", nextAttemptAt: { lte: now } }],
+  };
+
+  // Mix campaigns instead of draining them one at a time: take each active
+  // campaign's oldest due rows, then interleave them round-robin, higher
+  // priority first in every round. A high-priority campaign still goes first,
+  // but a lower-priority one (e.g. dental behind mental health) gets a turn
+  // every tick instead of waiting until the others are finished.
+  const dueCampaigns = await prisma.campaignRecipient.groupBy({ by: ["campaignId"], where: dueWhere });
+  const campaignOrder = await prisma.campaign.findMany({
+    where: { id: { in: dueCampaigns.map((d) => d.campaignId) } },
+    select: { id: true },
+    orderBy: [{ priority: "desc" }, { createdAt: "asc" }, { id: "asc" }],
   });
+  const perCampaign = Math.max(MAX_PROCESSED_PER_TICK, Math.ceil(DUE_WINDOW / Math.max(1, campaignOrder.length)));
+  const lists = await Promise.all(
+    campaignOrder.map((c) =>
+      prisma.campaignRecipient.findMany({
+        where: { ...dueWhere, campaignId: c.id },
+        include: {
+          smtpAccount: true,
+          campaign: { include: { googleAccount: true, microsoftAccount: true, smtpAccount: true, template: true } },
+          lead: true,
+        },
+        // Total order within a campaign (see the note below on ties).
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        take: perCampaign,
+      }),
+    ),
+  );
+  const due: (typeof lists)[number] = [];
+  for (let i = 0; due.length < DUE_WINDOW; i++) {
+    let added = false;
+    for (const list of lists) {
+      if (i < list.length) {
+        due.push(list[i]);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  // Notes on the window:
+  // - Ordering within a campaign MUST be a total order. `createdAt` alone is
+  //   NOT unique (every seed written by one `start` shares a timestamp), so
+  //   with a small window the planner could keep picking the same rows and
+  //   starve the ones behind a tie. `id` (a cuid) is the tie-breaker.
+  // - The window is wide (DUE_WINDOW rows): with only 10 rows, when those 10
+  //   belonged to mailboxes at their daily limit every tick skipped them all
+  //   and the other mailboxes never got a turn. Mailboxes found blocked are
+  //   remembered below, so their remaining rows are passed over cheaply.
   lastTickSkips.due = due.length;
   if (due.length === 0) return 0;
 
@@ -260,6 +280,7 @@ export async function processDueRecipients(): Promise<number> {
 
   let processed = 0;
   const blockedAccounts = new Set<string>();
+  const bounceGuard = new Map<string, Promise<boolean>>();
 
   for (const rec of due) {
     // Same per-tick work as before (10 recipients handled); the wider window
@@ -317,6 +338,21 @@ export async function processDueRecipients(): Promise<number> {
       skip("quota_paused");
       blockedAccounts.add(account.id);
       continue;
+    }
+
+    // Bounce guard: a mailbox whose recent hard-bounce rate is too high stops
+    // sending until the rate drops, so one bad list can't burn the domain.
+    if (provider === "smtp") {
+      let g = bounceGuard.get(account.id);
+      if (!g) {
+        g = mailboxBounceRate(account.id).then((x) => x.guarded).catch(() => false);
+        bounceGuard.set(account.id, g);
+      }
+      if (await g) {
+        skip("high_bounce_rate");
+        blockedAccounts.add(account.id);
+        continue;
+      }
     }
 
     // Daily application limit, enforced against the persistent counter. A
@@ -388,6 +424,8 @@ export async function processDueRecipients(): Promise<number> {
       last_name: rec.lead?.lastName ?? "",
       email: rec.recipient,
       practice_name: rec.lead?.practiceName ?? "",
+      icebreaker: rec.lead?.customField1 ?? "",
+      pain_point: rec.lead?.customField2 ?? "",
     };
     const subject = fillSubject(tpl.subject, values);
     const body = personalize(tpl.body, values);

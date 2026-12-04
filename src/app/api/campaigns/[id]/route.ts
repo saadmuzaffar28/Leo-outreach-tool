@@ -113,6 +113,24 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
     });
   }
 
+  // Opener automation settings — read every tick, editable any time.
+  if (
+    parsed.data.autoAddOpenersAfterHours !== undefined ||
+    parsed.data.autoAddOpenersMinOpens !== undefined ||
+    parsed.data.isOpenerCampaign !== undefined
+  ) {
+    await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: {
+        ...(parsed.data.autoAddOpenersAfterHours !== undefined
+          ? { autoAddOpenersAfterHours: parsed.data.autoAddOpenersAfterHours, isOpenerCampaign: true }
+          : {}),
+        ...(parsed.data.autoAddOpenersMinOpens !== undefined ? { autoAddOpenersMinOpens: parsed.data.autoAddOpenersMinOpens } : {}),
+        ...(parsed.data.isOpenerCampaign !== undefined ? { isOpenerCampaign: parsed.data.isOpenerCampaign } : {}),
+      },
+    });
+  }
+
   // Send priority — read by the worker every tick, so editable any time.
   if (parsed.data.priority !== undefined) {
     await prisma.campaign.update({

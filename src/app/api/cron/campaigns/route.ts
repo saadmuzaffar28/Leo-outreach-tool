@@ -1,6 +1,7 @@
 import { processDueRecipients, markCompletedCampaigns, lastTickSkips } from "@/lib/worker";
 import { processDueFollowUps } from "@/lib/followups/worker";
 import { requireCronSecret } from "@/lib/cron-auth";
+import { runOpenerAutomation } from "@/lib/opener-automation";
 import { jsonResponse } from "@/lib/http";
 
 export const runtime = "nodejs";
@@ -24,6 +25,13 @@ export async function GET(req: Request) {
 
   const started = Date.now();
   try {
+    // Add engaged openers to opener campaigns before picking what to send.
+    let openersAdded = 0;
+    try {
+      openersAdded = await runOpenerAutomation();
+    } catch (err) {
+      console.error("[cron/campaigns] opener automation failed", err);
+    }
     const processed = await processDueRecipients();
     const followUpsProcessed = await processDueFollowUps();
     const completed = await markCompletedCampaigns();
@@ -32,6 +40,7 @@ export async function GET(req: Request) {
       ok: true,
       tick: "campaigns",
       processed,
+      openersAdded,
       skips: { ...lastTickSkips },
       followUpsProcessed,
       completedCampaigns: completed.length,

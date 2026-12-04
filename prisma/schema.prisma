@@ -258,6 +258,15 @@ model Campaign {
   /// Send priority: the worker takes due recipients from higher-priority
   /// campaigns first (oldest first within a priority). 0 = normal.
   priority           Int                 @default(0)
+  /// Opener automation: when set, people who opened an email from ANY other
+  /// campaign this many hours ago (and have not replied) are added to this
+  /// campaign automatically. NULL = off.
+  autoAddOpenersAfterHours Int?
+  /// Opener automation: only people with at least this many real opens.
+  autoAddOpenersMinOpens   Int     @default(3)
+  /// A campaign that targets openers (manual or automatic). Opens of its own
+  /// emails never trigger the automation, and its recipients are not re-added.
+  isOpenerCampaign   Boolean             @default(false)
   /// Per-campaign opt-in for open/reply tracking. When FALSE the send path
   /// adds NO tracking pixel and NO custom Message-ID header, so the outbound
   /// message is built exactly as it was before tracking existed. Default TRUE

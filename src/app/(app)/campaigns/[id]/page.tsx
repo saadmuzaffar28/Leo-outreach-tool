@@ -107,6 +107,35 @@ export default async function CampaignDetailPage({
   ]);
   const mailboxPerf = tab === "mailboxes" ? await getCampaignMailboxPerformance(campaign.id, session.sub, sinceOpt) : [];
 
+  // Real (non-automated) opens per recipient, for the message log and the
+  // Opens tab's "who opened" list.
+  const [openGroups, repliedRows, bounceRows] = await Promise.all([
+    prisma.emailOpenEvent.groupBy({
+      by: ["recipientId"],
+      where: { campaignId: campaign.id, kind: { not: "automated" }, ...(since ? { createdAt: { gte: since } } : {}) },
+      _count: { _all: true },
+      _max: { createdAt: true },
+    }),
+    prisma.emailReplyEvent.findMany({
+      where: { campaignId: campaign.id, kind: "reply", recipientId: { not: null } },
+      select: { recipientId: true },
+    }),
+    prisma.bounceEvent.findMany({
+      where: { campaignId: campaign.id },
+      orderBy: { at: "desc" },
+      select: { recipientId: true, kind: true, code: true, source: true, at: true },
+    }),
+  ]);
+  const bounceByRecipient = new Map<string, (typeof bounceRows)[number]>();
+  for (const b of bounceRows) if (!bounceByRecipient.has(b.recipientId)) bounceByRecipient.set(b.recipientId, b);
+  const bouncedRecipientsList = recipients.filter((r) => bounceByRecipient.has(r.id));
+  const opensByRecipient = new Map(openGroups.map((g) => [g.recipientId, { count: g._count._all, last: g._max.createdAt }]));
+  const repliedSet = new Set(repliedRows.map((r) => r.recipientId));
+  const openers = recipients
+    .filter((r) => opensByRecipient.has(r.id))
+    .map((r) => ({ r, ...opensByRecipient.get(r.id)! }))
+    .sort((a, b) => b.count - a.count || (b.last?.getTime() ?? 0) - (a.last?.getTime() ?? 0));
+
   const stats = KEYS.reduce<Record<string, number>>((acc, k) => {
     acc[k] = counts.find((r) => r.status === k)?._count._all ?? 0;
     return acc;
@@ -311,11 +340,12 @@ export default async function CampaignDetailPage({
             />
           ) : null}
 
-          <div className="mb-8 grid grid-cols-2 gap-4 md:grid-cols-5">
+          <div className="mb-8 grid grid-cols-2 gap-4 md:grid-cols-6">
             <MetricCard value={KEYS.reduce((a, k) => a + stats[k], 0)} label="Recipients" />
             <MetricCard value={stats.sent} label="Sent" tone="emerald" />
             <MetricCard value={stats.failed} label="Failed" tone="red" />
             <MetricCard value={stats.skipped} label="Skipped" />
+            <MetricCard value={bouncedRecipientsList.length} label="Bounced" tone={bouncedRecipientsList.length ? "red" : "slate"} />
             <MetricCard value={stats.pending + stats.sending} label="Remaining" />
           </div>
 
@@ -335,6 +365,7 @@ export default async function CampaignDetailPage({
                       <th className="px-4 py-3">Name</th>
                       <th className="px-4 py-3">Sending mailbox</th>
                       <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Opens</th>
                       <th className="px-4 py-3">Attempts</th>
                       <th className="px-4 py-3">Last error</th>
                       <th className="px-4 py-3">Sent at</th>
@@ -350,7 +381,26 @@ export default async function CampaignDetailPage({
                         <td className="px-4 py-3 text-slate-600">
                           {r.smtpAccount?.email ?? legacySmtpEmail ?? "—"}
                         </td>
-                        <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
+                        <td className="px-4 py-3">
+                          <StatusBadge status={r.status} />
+                          {bounceByRecipient.has(r.id) ? (
+                            <span className="ml-1.5 rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700">Bounced</span>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-3">
+                          {opensByRecipient.has(r.id) ? (
+                            <span
+                              className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                                opensByRecipient.get(r.id)!.count >= 3 ? "bg-orange-100 text-orange-800" : "bg-emerald-50 text-emerald-700"
+                              }`}
+                              title={`Last opened ${opensByRecipient.get(r.id)!.last?.toLocaleString() ?? ""}`}
+                            >
+                              {opensByRecipient.get(r.id)!.count}×
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-slate-500">{r.attempts}</td>
                         <td className="px-4 py-3">
                           <span className="block max-w-[240px] truncate text-xs text-slate-500" title={r.lastError ?? ""}>
@@ -405,6 +455,51 @@ export default async function CampaignDetailPage({
                 <MetricCard value={analytics.humanOpens} label="Estimated human opens" />
                 <MetricCard value={analytics.automatedOpens} label="Automated opens" tone="amber" />
               </div>
+              <Card className="mb-6">
+                <CardHeader
+                  title="Who opened"
+                  description={`${openers.length} recipients with real opens, most opens first. ${openers.filter((o) => o.count >= 3).length} opened 3+ times.`}
+                />
+                {openers.length === 0 ? (
+                  <EmptyState title="No opens yet" description="Recipients appear here after their first real open." />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="border-b border-slate-100 text-xs uppercase text-slate-500">
+                        <tr>
+                          <th className="px-6 py-3">Recipient</th>
+                          <th className="px-4 py-3">Name</th>
+                          <th className="px-4 py-3">Opens</th>
+                          <th className="px-4 py-3">Last opened</th>
+                          <th className="px-4 py-3">Sent</th>
+                          <th className="px-4 py-3">Replied</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {openers.map(({ r, count, last }) => (
+                          <tr key={r.id} className="hover:bg-slate-50">
+                            <td className="px-6 py-3 text-slate-700">{r.recipient}</td>
+                            <td className="px-4 py-3 text-slate-600">
+                              {r.lead ? [r.lead.firstName !== "there" ? r.lead.firstName : "", r.lead.lastName].filter(Boolean).join(" ") || "—" : "—"}
+                              {r.lead?.practiceName ? <span className="block text-xs text-slate-400">{r.lead.practiceName}</span> : null}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className={`rounded px-2 py-0.5 text-xs font-semibold ${count >= 3 ? "bg-orange-100 text-orange-800" : "bg-emerald-50 text-emerald-700"}`}>
+                                {count}×
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-slate-500">{last ? last.toLocaleString() : "—"}</td>
+                            <td className="px-4 py-3 text-slate-500">{r.sentAt ? r.sentAt.toLocaleDateString() : "—"}</td>
+                            <td className="px-4 py-3">
+                              {repliedSet.has(r.id) ? <span className="text-xs font-medium text-emerald-700">Yes</span> : <span className="text-xs text-slate-400">No</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </Card>
               <Card>
                 <CardHeader
                   title="Automated vs human"
@@ -530,8 +625,9 @@ export default async function CampaignDetailPage({
         <>
           <div className="mb-4">
             <Alert kind="info">
-              A bounce is recorded only when the <strong>sending server refused the envelope recipient</strong> (server
-              evidence). A failure before acceptance (auth, TLS, connection, quota) is a sending failure, not a bounce.
+              A bounce is recorded when the receiving server <strong>refused the address while sending</strong>, or when a
+              <strong>bounce notice</strong> (&ldquo;address not found&rdquo;) arrives later in the sending mailbox. A failure
+              before acceptance (auth, TLS, connection, quota) is a sending failure, not a bounce.
               {campaign.microsoftAccount
                 ? " Microsoft bounce feeds are unavailable with the current scopes, so no bounces are shown for Outlook."
                 : campaign.googleAccount
@@ -545,14 +641,50 @@ export default async function CampaignDetailPage({
             <MetricCard value={analytics.otherBounces} label="Other delivery failures" />
             <MetricCard value={analytics.bouncedRecipients} label="Recipients bounced" />
           </div>
-          {analytics.hardBounces + analytics.softBounces + analytics.otherBounces === 0 ? (
+          {bouncedRecipientsList.length === 0 ? (
             <Card>
               <EmptyState
                 title="No recorded bounces"
-                description="No server-reported envelope rejections for this campaign. This is not a claim that every address is deliverable."
+                description="Nothing from this campaign has come back undelivered yet."
               />
             </Card>
-          ) : null}
+          ) : (
+            <Card>
+              <CardHeader
+                title="Bounced recipients"
+                description={`${bouncedRecipientsList.length} of ${recipients.filter((r) => r.sentAt).length} sent came back undelivered. Each is suppressed and its follow-ups stopped.`}
+              />
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-slate-100 text-xs uppercase text-slate-500">
+                    <tr>
+                      <th className="px-6 py-3">Recipient</th>
+                      <th className="px-4 py-3">Sent from</th>
+                      <th className="px-4 py-3">Type</th>
+                      <th className="px-4 py-3">Code</th>
+                      <th className="px-4 py-3">When</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {bouncedRecipientsList.map((r) => {
+                      const b = bounceByRecipient.get(r.id)!;
+                      return (
+                        <tr key={r.id}>
+                          <td className="px-6 py-2.5 text-slate-700">{r.recipient}</td>
+                          <td className="px-4 py-2.5 text-slate-600">{r.smtpAccount?.email ?? "—"}</td>
+                          <td className="px-4 py-2.5 text-slate-600">
+                            {b.source === "bounce_notice" ? "Bounce notice" : "Refused at send"} · {b.kind}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-slate-500">{b.code ?? "—"}</td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-slate-500">{b.at.toLocaleString()}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
         </>
       ) : null}
 

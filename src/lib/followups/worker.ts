@@ -250,6 +250,8 @@ export async function processDueFollowUps(): Promise<number> {
       last_name: rec.lead?.lastName ?? "",
       email: rec.recipient,
       practice_name: rec.lead?.practiceName ?? "",
+      icebreaker: rec.lead?.customField1 ?? "",
+      pain_point: rec.lead?.customField2 ?? "",
     };
     const subject = replySubject(fillSubject(tpl.subject, values));
     const body = personalize(tpl.body, values);

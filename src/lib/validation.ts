@@ -145,6 +145,9 @@ export const campaignUpdateSchema = z
     trackingEnabled: z.boolean().optional(),
     linkTrackingEnabled: z.boolean().optional(),
     priority: z.number().int().min(0).max(100).optional(),
+    autoAddOpenersAfterHours: z.number().int().min(1).max(720).nullable().optional(),
+    autoAddOpenersMinOpens: z.number().int().min(1).max(50).optional(),
+    isOpenerCampaign: z.boolean().optional(),
     followUpEnabled: z.boolean().optional(),
     followUps: z
       .array(
@@ -160,6 +163,9 @@ export const campaignUpdateSchema = z
     (v) =>
       v.templateId !== undefined ||
       v.priority !== undefined ||
+      v.autoAddOpenersAfterHours !== undefined ||
+      v.autoAddOpenersMinOpens !== undefined ||
+      v.isOpenerCampaign !== undefined ||
       v.smtpAccountIds !== undefined ||
       v.verificationPolicy !== undefined ||
       v.trackingEnabled !== undefined ||

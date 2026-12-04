@@ -2,8 +2,7 @@ import { redirect } from "next/navigation";
 import Link from "next/link";
 import { getSession } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { PageHeader, Card, StatusBadge, ButtonLink, EmptyState, Progress } from "@/components/ui";
-import { Icon } from "@/components/icons";
+import { PageHeader, Card, StatusBadge, ButtonLink, EmptyState } from "@/components/ui";
 import { SectionTabs } from "@/components/section-tabs";
 import { SmsCampaignsTable } from "@/components/sms/sms-campaigns-table";
 import { DemoModeBanner } from "@/components/sms/demo-banner";
@@ -98,79 +97,63 @@ export default async function CampaignsPage({ searchParams }: { searchParams: Se
           />
         </Card>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid gap-4 md:grid-cols-2">
           {campaigns.map((c) => {
             const bucket = byCampaign.get(c.id) ?? {};
             const total = KEYS.reduce((acc, k) => acc + (bucket[k] ?? 0), 0);
-            const sent = bucket["sent"] ?? 0;
-            const failed = bucket["failed"] ?? 0;
-            const skipped = bucket["skipped"] ?? 0;
-            const remaining = (bucket["pending"] ?? 0) + (bucket["sending"] ?? 0);
-            const pct = total > 0 ? ((sent + failed + skipped) / total) * 100 : 0;
             return (
-              <Card key={c.id} className="flex flex-col p-5 transition-shadow hover:shadow-pop">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="mb-1.5 flex items-center gap-2">
-                      <span className="inline-flex items-center rounded-md bg-brand-50 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-brand-700 ring-1 ring-inset ring-brand-100">
+              <Card key={c.id}>
+                <div className="p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="mr-2 inline-flex items-center rounded bg-blue-50 px-1.5 py-0.5 text-xs font-semibold text-blue-700">
                         Email
                       </span>
-                      <StatusBadge status={c.status} />
+                      <Link
+                        href={`/campaigns/${c.id}`}
+                        className="font-semibold text-slate-900 hover:text-brand-700"
+                      >
+                        {c.name}
+                      </Link>
+                      <p className="mt-0.5 text-sm text-slate-500">
+                        {campaignTemplateName(c) ? `Template: ${campaignTemplateName(c)}` : "No template"}
+                      </p>
                     </div>
+                    <StatusBadge status={c.status} />
+                  </div>
+                  <div className="mt-4 grid grid-cols-5 gap-2 text-center text-xs">
+                    <div>
+                      <p className="font-bold text-slate-900">{total}</p>
+                      <p className="text-slate-400">Total</p>
+                    </div>
+                    <div>
+                      <p className="font-bold text-emerald-600">{bucket["sent"] ?? 0}</p>
+                      <p className="text-slate-400">Sent</p>
+                    </div>
+                    <div>
+                      <p className="font-bold text-red-600">{bucket["failed"] ?? 0}</p>
+                      <p className="text-slate-400">Failed</p>
+                    </div>
+                    <div>
+                      <p className="font-bold text-slate-500">{bucket["skipped"] ?? 0}</p>
+                      <p className="text-slate-400">Skipped</p>
+                    </div>
+                    <div>
+                      <p className="font-bold text-slate-600">
+                        {(bucket["pending"] ?? 0) + (bucket["sending"] ?? 0)}
+                      </p>
+                      <p className="text-slate-400">Remaining</p>
+                    </div>
+                  </div>
+                  <div className="mt-4 flex justify-end gap-2">
                     <Link
                       href={`/campaigns/${c.id}`}
-                      className="block truncate text-[15px] font-semibold tracking-tight text-slate-900 hover:text-brand-700"
+                      className="rounded-lg px-3 py-1.5 text-sm font-medium text-brand-600 hover:bg-brand-50"
                     >
-                      {c.name}
+                      Manage
                     </Link>
-                    <p className="mt-0.5 truncate text-[12.5px] text-slate-500">
-                      {campaignTemplateName(c) ? `Template: ${campaignTemplateName(c)}` : "No template"}
-                    </p>
+                    <DeleteCampaignButton id={c.id} name={c.name} />
                   </div>
-                </div>
-
-                <div className="mt-4">
-                  <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-slate-500">
-                    <span>{total} recipient{total === 1 ? "" : "s"}</span>
-                    <span className="tabular-nums">{Math.round(pct)}% complete</span>
-                  </div>
-                  <Progress
-                    value={pct}
-                    tone={failed > 0 ? "amber" : "brand"}
-                    label={`${c.name} delivery progress`}
-                  />
-                </div>
-
-                <dl className="mt-4 grid grid-cols-4 gap-2 rounded-xl bg-slate-50/80 px-3 py-2.5 text-center">
-                  <div>
-                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Sent</dt>
-                    <dd className="text-[15px] font-bold tabular-nums text-emerald-600">{sent}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Failed</dt>
-                    <dd className={`text-[15px] font-bold tabular-nums ${failed > 0 ? "text-red-600" : "text-slate-400"}`}>
-                      {failed}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Skipped</dt>
-                    <dd className="text-[15px] font-bold tabular-nums text-slate-500">{skipped}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Left</dt>
-                    <dd className="text-[15px] font-bold tabular-nums text-slate-700">{remaining}</dd>
-                  </div>
-                </dl>
-
-                <div className="mt-4 flex items-center justify-end gap-1 border-t border-slate-100 pt-3">
-                  <Link
-                    href={`/campaigns/${c.id}`}
-                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12.5px] font-semibold text-brand-600 transition-colors hover:bg-brand-50"
-                  >
-                    Manage
-                    <Icon name="chevronRight" className="h-3.5 w-3.5" />
-                  </Link>
-                  <DeleteCampaignButton id={c.id} name={c.name} />
                 </div>
               </Card>
             );

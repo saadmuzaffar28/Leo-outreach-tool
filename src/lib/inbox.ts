@@ -126,6 +126,7 @@ export async function getInboxMessage(userId: string, id: string) {
           select: {
             subject: true,
             sentAt: true,
+            recipient: true,
             campaign: { select: { id: true, name: true } },
             lead: { select: { id: true, firstName: true, lastName: true, practiceName: true, phone: true } },
           },
@@ -144,6 +145,9 @@ export async function getInboxMessage(userId: string, id: string) {
     select: { id: true, subject: true, snippet: true, receivedAt: true },
   });
 
+  const contactEmails = removableEmails(row.sender, recipient?.recipient);
+  const suppressedCount = await prisma.suppression.count({ where: { userId, email: { in: contactEmails } } });
+
   const full = row.bodyText ?? "";
   return {
     id: row.id,
@@ -155,6 +159,7 @@ export async function getInboxMessage(userId: string, id: string) {
     canReply: row.provider === "imap" && Boolean(mailbox),
     isRead: row.isRead,
     archived: row.archivedAt !== null,
+    suppressed: suppressedCount > 0,
     matched: row.matched,
     kind: row.kind,
     folder: row.folder,
@@ -251,4 +256,41 @@ export async function sendInboxReply(userId: string, id: string, bodyText: strin
 
 export async function unreadInboxCount(userId: string): Promise<number> {
   return prisma.emailReplyEvent.count({ where: { userId, archivedAt: null, isRead: false } });
+}
+
+/** The sender plus the address the campaign emailed, if different (lowercased, deduped). */
+function removableEmails(sender: string, campaignAddress?: string | null): string[] {
+  return Array.from(new Set([sender, campaignAddress].filter((v): v is string => Boolean(v)).map((e) => e.trim().toLowerCase())));
+}
+
+/**
+ * "Remove this email": the person asked not to be contacted again.
+ * Suppresses the sender (and the address the campaign emailed, if different),
+ * and stops every follow-up still due to them. The message stays in the inbox.
+ */
+export async function removeInboxContact(userId: string, id: string): Promise<{ emails: string[]; followUpsStopped: number } | null> {
+  const row = await prisma.emailReplyEvent.findFirst({ where: { id, userId }, select: { id: true, sender: true, recipientId: true } });
+  if (!row) return null;
+  const original = row.recipientId
+    ? await prisma.campaignRecipient.findUnique({ where: { id: row.recipientId }, select: { recipient: true } })
+    : null;
+  const emails = removableEmails(row.sender, original?.recipient);
+  for (const email of emails) {
+    await prisma.suppression.upsert({
+      where: { userId_email: { userId, email } },
+      update: { reason: "Asked to be removed (replied)" },
+      create: { userId, email, reason: "Asked to be removed (replied)" },
+    });
+  }
+  const recipients = await prisma.campaignRecipient.findMany({
+    where: {
+      campaign: { userId },
+      followUpStoppedAt: null,
+      OR: emails.map((e) => ({ recipient: { equals: e, mode: "insensitive" as const } })),
+    },
+    select: { id: true },
+  });
+  const { stopRecipientFollowUps } = await import("@/lib/followups/service");
+  for (const r of recipients) await stopRecipientFollowUps(r.id, "removal_requested");
+  return { emails, followUpsStopped: recipients.length };
 }

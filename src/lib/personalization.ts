@@ -3,6 +3,10 @@ export interface TemplateVariables {
   last_name: string;
   email: string;
   practice_name: string;
+  /** Lead.customField1: a personal opening line written from the lead's signals. */
+  icebreaker?: string;
+  /** Lead.customField2: the specific problem this practice most likely has. */
+  pain_point?: string;
 }
 
 export interface TemplateVariableDef {
@@ -16,6 +20,8 @@ export const TEMPLATE_VARIABLES: TemplateVariableDef[] = [
   { key: "last_name", label: "{{last_name}}", description: "Lead's last name" },
   { key: "email", label: "{{email}}", description: "Lead's email address" },
   { key: "practice_name", label: "{{practice_name}}", description: "Practice / company name" },
+  { key: "icebreaker", label: "{{icebreaker}}", description: "Personal opening line (lead custom field 1)" },
+  { key: "pain_point", label: "{{pain_point}}", description: "Practice-specific pain point (lead custom field 2)" },
 ];
 
 const variableRegex = (key: string) => new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, "gi");
@@ -61,6 +67,8 @@ export const PREVIEW_LEAD: TemplateVariables = {
   last_name: "Smith",
   email: "john@example.com",
   practice_name: "ABC Medical Group",
+  icebreaker: "Congrats on getting ABC Medical Group off the ground this year.",
+  pain_point: "claims that come back denied for small coding or eligibility fixes",
 };
 
 /**

@@ -32,6 +32,7 @@ type Detail = {
   mailbox: string | null;
   canReply: boolean;
   archived: boolean;
+  suppressed: boolean;
   matched: boolean;
   kind: string;
   folder: string;
@@ -98,6 +99,8 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const firstSync = useRef(false);
 
   const load = useCallback(
@@ -171,6 +174,7 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
     setDraft("");
     setShowQuoted(false);
     setError(null);
+    setNotice(null);
     setDetailLoading(true);
     try {
       const res = await fetch(`/api/inbox/${id}`, { cache: "no-store" });
@@ -200,6 +204,27 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
     if (selected === id) {
       setSelected(null);
       setDetail(null);
+    }
+  }
+
+  async function removeContact() {
+    if (!detail) return;
+    const who = detail.fromName ? `${detail.fromName} <${detail.sender}>` : detail.sender;
+    if (!window.confirm(`Remove ${who}?
+
+They are added to the suppression list, every follow-up to them stops, and Leo never emails them again.`)) return;
+    setRemoving(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/inbox/${detail.id}/remove`, { method: "POST" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error ?? "Could not remove");
+      setNotice(`Removed ${data.emails.join(", ")}. ${data.followUpsStopped} follow-up${data.followUpsStopped === 1 ? "" : "s"} stopped.`);
+      setDetail({ ...detail, suppressed: true });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not remove");
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -235,6 +260,21 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
       setSending(false);
     }
   }
+
+  const RemoveButton = () =>
+    detail ? (
+      detail.suppressed ? (
+        <span className="ml-auto rounded bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-500">Removed · never emailed again</span>
+      ) : (
+        <button
+          onClick={removeContact}
+          disabled={removing}
+          className="ml-auto rounded-lg border border-red-200 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+        >
+          {removing ? "Removing…" : "Remove this email"}
+        </button>
+      )
+    ) : null;
 
   const tabs: { key: View; label: string }[] = [
     { key: "all", label: "All mail" },
@@ -483,12 +523,18 @@ export function InboxClient({ mailboxes }: { mailboxes: string[] }) {
                         {sending ? "Sending…" : "Send reply"}
                       </button>
                       <span className="text-xs text-slate-500">Sent from {detail.mailbox} in the same thread, with its signature.</span>
+                      <RemoveButton />
                     </div>
                     {error ? <p className="mt-2 text-sm text-red-600">{error}</p> : null}
                   </>
                 ) : (
-                  <p className="text-xs text-slate-500">Reply from the mailbox itself; this one cannot send from Leo.</p>
+                  <div className="flex items-center gap-3">
+                    <p className="text-xs text-slate-500">Reply from the mailbox itself; this one cannot send from Leo.</p>
+                    <RemoveButton />
+                  </div>
                 )}
+                {notice ? <p className="mt-2 text-sm text-emerald-700">{notice}</p> : null}
+                {!detail.canReply && error ? <p className="mt-2 text-sm text-red-600">{error}</p> : null}
               </div>
             </div>
           )}

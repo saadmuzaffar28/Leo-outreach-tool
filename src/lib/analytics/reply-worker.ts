@@ -298,8 +298,19 @@ async function ingestForInbox(
     (await attributeByMessageIdOrSender(opts.userId, opts.headers, sender));
 
   const classified = classifyInbound(opts.headers);
-  // Bounce notices and DMARC aggregate reports are noise in the inbox.
-  if (classified === "bounce" || isDmarcReport(sender, opts.headers.subject)) return "skipped";
+  // Bounce notices: not shown in the inbox, but acted on — the failed address
+  // is suppressed and its follow-ups stopped, so it is never emailed again.
+  if (classified === "bounce") {
+    try {
+      const body = await opts.loadBody();
+      if (body) await handleBounceNotice(opts.userId, opts.mailboxSelfEmail, body.text);
+    } catch (err) {
+      console.error("[reply-worker] bounce handling failed", err instanceof Error ? err.message : "unknown");
+    }
+    return "skipped";
+  }
+  // DMARC aggregate reports are noise in the inbox.
+  if (isDmarcReport(sender, opts.headers.subject)) return "skipped";
   const kind: InboxKind =
     classified !== "reply"
       ? classified
@@ -385,6 +396,74 @@ async function ingestForInbox(
     if ((err as { code?: string })?.code !== "P2002") throw err;
   }
   return "recorded";
+}
+
+const HARD_BOUNCE =
+  /address not found|does(n't| not) exist|no such user|user unknown|unknown user|mailbox (is )?unavailable|recipient address rejected|invalid recipient|undeliverable|5\.1\.1|5\.1\.0|5\.4\.1|5\.1\.10|550[ -]|couldn't be delivered|could not be delivered|wasn't delivered|was not delivered|delivery has failed|permanent(ly)? fail/i;
+const TEMPORARY = /4\.\d\.\d|temporar|try again later|deferred|mailbox (is )?full|over quota|quota exceeded/i;
+
+/**
+ * The address(es) a bounce notice says failed. Prefers the machine-readable
+ * DSN fields (Final-Recipient / Original-Recipient), then any address the
+ * text mentions that is not the mailbox itself or a mailer-daemon.
+ */
+export function bouncedAddresses(text: string, mailboxSelf: string): string[] {
+  const self = mailboxSelf.toLowerCase();
+  const dsn = Array.from(text.matchAll(/(?:final|original)-recipient:\s*(?:rfc822;)?\s*<?([^\s<>;]+@[^\s<>;]+)>?/gi), (m) => m[1]);
+  const pool = dsn.length > 0 ? dsn : Array.from(text.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/g), (m) => m[0]);
+  const out = new Set<string>();
+  for (const raw of pool) {
+    const e = raw.toLowerCase().replace(/[.,;:]+$/, "");
+    if (e === self || /^(mailer-daemon|postmaster|noreply|no-reply)@/.test(e) || /googlemail\.com$|google\.com$/.test(e)) continue;
+    out.add(e);
+  }
+  return Array.from(out);
+}
+
+/**
+ * Act on a bounce notice: for each failed address this user actually emailed,
+ * add it to the suppression list and stop its follow-ups. Temporary failures
+ * (mailbox full, try again later) are left alone.
+ */
+export async function handleBounceNotice(userId: string, mailboxSelf: string, text: string): Promise<number> {
+  if (!HARD_BOUNCE.test(text) || (TEMPORARY.test(text) && !/5\.\d\.\d/.test(text))) return 0;
+  const addresses = bouncedAddresses(text, mailboxSelf);
+  if (addresses.length === 0) return 0;
+  const recipients = await prisma.campaignRecipient.findMany({
+    where: { recipient: { in: addresses, mode: "insensitive" }, campaign: { userId }, sentAt: { not: null } },
+    select: { id: true, recipient: true, followUpStoppedAt: true, campaignId: true, smtpAccountId: true },
+  });
+  if (recipients.length === 0) return 0;
+  // Record the bounce (one per recipient; the dedupe key makes re-scans safe)
+  // so the Bounces page and the per-mailbox bounce guard see it.
+  const code = text.match(/\b5\.\d{1,2}\.\d{1,2}\b/)?.[0] ?? text.match(/\b55\d\b/)?.[0] ?? null;
+  await prisma.bounceEvent.createMany({
+    data: recipients.map((r) => ({
+      userId,
+      campaignId: r.campaignId,
+      recipientId: r.id,
+      provider: "smtp",
+      mailboxId: r.smtpAccountId,
+      kind: "hard",
+      code,
+      source: "bounce_notice",
+      dedupeKey: "bounce_notice",
+    })),
+    skipDuplicates: true,
+  });
+  const emails = Array.from(new Set(recipients.map((r) => r.recipient.toLowerCase())));
+  for (const email of emails) {
+    await prisma.suppression.upsert({
+      where: { userId_email: { userId, email } },
+      update: {},
+      create: { userId, email, reason: "Bounced: address does not exist" },
+    });
+  }
+  const { stopRecipientFollowUps } = await import("@/lib/followups/service");
+  for (const r of recipients) {
+    if (!r.followUpStoppedAt) await stopRecipientFollowUps(r.id, "bounced");
+  }
+  return emails.length;
 }
 
 /** DMARC aggregate/forensic reports (Google, Yahoo, Microsoft, GoDaddy …). */

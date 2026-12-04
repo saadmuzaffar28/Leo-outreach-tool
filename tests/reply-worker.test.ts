@@ -288,6 +288,31 @@ describe("inbox noise filter", () => {
   });
 });
 
+describe("bounce notices", () => {
+  it("suppress the failed address and stop its follow-ups; temporary failures are ignored", async () => {
+    const user = await createUser(prisma, `b-${Date.now()}@test.example`);
+    const campaign = await prisma.campaign.create({ data: { userId: user.id, name: "C" } });
+    const rec = await prisma.campaignRecipient.create({
+      data: { campaignId: campaign.id, recipient: "gone@clinic.example", status: "sent", sentAt: new Date() },
+    });
+    const text = [
+      "Address not found",
+      "",
+      "Your message wasn't delivered to gone@clinic.example because the address couldn't be found.",
+      "",
+      "Final-Recipient: rfc822; gone@clinic.example",
+      "Status: 5.1.1",
+    ].join("\n");
+    expect(await worker.handleBounceNotice(user.id, "mark@ours.example", text)).toBe(1);
+    expect(await prisma.suppression.count({ where: { userId: user.id, email: "gone@clinic.example" } })).toBe(1);
+    const after = await prisma.campaignRecipient.findUniqueOrThrow({ where: { id: rec.id } });
+    expect(after.followUpStoppedAt).not.toBeNull();
+
+    const temp = "Delivery incomplete. The recipient's mailbox is full, we'll try again later. 4.2.2 full@clinic.example";
+    expect(await worker.handleBounceNotice(user.id, "mark@ours.example", temp)).toBe(0);
+  });
+});
+
 describe("stripQuotedReply", () => {
   it("cuts Gmail and Outlook quoted history", () => {
     expect(worker.stripQuotedReply("Sounds good\n\nOn Tue, Dec 1, 2026 at 9:00 AM Mark <m@x.com> wrote:\n> old")).toBe("Sounds good");

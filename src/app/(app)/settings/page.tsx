@@ -11,6 +11,7 @@ import { AccountSignatureEditor } from "@/components/account-signature-editor";
 import { SuppressionManager } from "@/components/suppression-manager";
 import { SendSettingsForm } from "@/components/send-settings-form";
 import { SmtpAccountsManager } from "@/components/smtp-accounts-manager";
+import { BulkMailboxUpload } from "@/components/bulk-mailbox-upload";
 import { getSendSettings } from "@/lib/settings";
 import { dailyKey, getDailyCounter, isQuotaPaused, remainingBudget, isWithinDailyBudget } from "@/lib/quota";
 import Link from "next/link";
@@ -258,6 +259,14 @@ export default async function SettingsPage({
           </div>
         </Card>
       </div>
+
+      <Card className="mt-6">
+        <CardHeader
+          title="Connect mailboxes from a CSV"
+          description="Reconnect or add many mailboxes at once from a file of logins."
+        />
+        <BulkMailboxUpload />
+      </Card>
 
       <Card className="mt-6">
         <CardHeader

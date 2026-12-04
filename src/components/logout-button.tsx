@@ -3,9 +3,8 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button } from "@/components/ui";
-import { Icon } from "@/components/icons";
 
-export function LogoutButton({ iconOnly = false }: { iconOnly?: boolean }) {
+export function LogoutButton() {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
 
@@ -17,21 +16,6 @@ export function LogoutButton({ iconOnly = false }: { iconOnly?: boolean }) {
       router.push("/login");
       router.refresh();
     }
-  }
-
-  if (iconOnly) {
-    return (
-      <button
-        type="button"
-        onClick={logout}
-        disabled={busy}
-        title="Sign out"
-        aria-label="Sign out"
-        className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-white hover:text-slate-700 disabled:opacity-50"
-      >
-        <Icon name="logout" className="h-[17px] w-[17px]" />
-      </button>
-    );
   }
 
   return (

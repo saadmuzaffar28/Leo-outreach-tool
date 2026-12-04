@@ -1,26 +1,18 @@
 import type { Metadata } from "next";
+import { Inter } from "next/font/google";
 import "./globals.css";
+
+const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
 
 export const metadata: Metadata = {
   title: "Leo Outreach CRM",
-  description: "RCM outreach email and SMS campaigns for Leo",
+  description: "RCM outreach email campaigns for Leo's outreach",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
-      <head>
-        {/* Loaded with a plain stylesheet link rather than next/font so a font
-            CDN outage can never fail a production build. If the request fails
-            the stack in tailwind.config.ts falls back to the system UI font. */}
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
-          rel="stylesheet"
-        />
-      </head>
-      <body className="min-h-screen bg-slate-50">{children}</body>
+    <html lang="en" className={inter.variable}>
+      <body className="min-h-screen bg-canvas font-sans">{children}</body>
     </html>
   );
 }

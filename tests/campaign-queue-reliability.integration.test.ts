@@ -143,6 +143,24 @@ describe("processDueRecipients — campaign priority", () => {
   });
 });
 
+describe("processDueRecipients — campaign mixing", () => {
+  it("gives a lower-priority campaign a share of every tick instead of starving it", async () => {
+    await resetCampaigns();
+    const high = await freshCampaign({ status: "active" });
+    const low = await freshCampaign({ status: "active" });
+    await prisma.campaign.update({ where: { id: high.campaign.id }, data: { priority: 10 } });
+    await createRecipients(prisma, high.campaign.id, Array.from({ length: 20 }, (_, i) => ({ email: `hi-${i}@example.com` })));
+    await createRecipients(prisma, low.campaign.id, Array.from({ length: 20 }, (_, i) => ({ email: `lo-${i}@example.com` })));
+
+    await worker.processDueRecipients();
+
+    const highSent = await prisma.campaignRecipient.count({ where: { campaignId: high.campaign.id, status: "sent" } });
+    const lowSent = await prisma.campaignRecipient.count({ where: { campaignId: low.campaign.id, status: "sent" } });
+    expect(highSent).toBe(5);
+    expect(lowSent).toBe(5);
+  });
+});
+
 describe("processDueRecipients — selection order", () => {
   /**
    * Every recipient seeded by one `start` shares a createdAt to the
